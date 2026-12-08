@@ -1,0 +1,13 @@
+.git
+.gitignore
+Manifest*.toml
+LocalPreferences.toml
+JuliaLocalPreferences.toml
+*.cov
+*.mem
+docs/build/
+docs/site/
+output/
+*.vtu
+*.vtkhdf
+*.h5

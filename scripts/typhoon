@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+IMAGE_NAME="${IMAGE_NAME:-typhoon:dev}"
+TYPHOON_GPU="${TYPHOON_GPU:-1}"
+TYPHOON_BACKEND="${TYPHOON_BACKEND:-auto}"
+JULIA_DEPOT_VOLUME="${JULIA_DEPOT_VOLUME:-typhoon-julia-depot}"
+
+detect_engine() {
+    if [[ -n "${CONTAINER_ENGINE:-}" ]]; then
+        echo "${CONTAINER_ENGINE}"
+        return
+    fi
+    if command -v podman >/dev/null 2>&1; then
+        echo "podman"
+    elif command -v docker >/dev/null 2>&1; then
+        echo "docker"
+    elif command -v docker.exe >/dev/null 2>&1; then
+        echo "docker.exe"
+    else
+        echo "Error: neither podman nor docker was found on PATH." >&2
+        exit 1
+    fi
+}
+
+ENGINE=""
+ensure_engine() {
+    if [[ -z "${ENGINE}" ]]; then
+        ENGINE="$(detect_engine)"
+    fi
+}
+
+run_container() {
+    ensure_engine
+    local interactive_flag=()
+    if [[ "${1:-}" == "--interactive" ]]; then
+        interactive_flag=(-it)
+        shift
+    fi
+
+    local engine_flags=()
+    if [[ "${ENGINE}" == "podman" ]]; then
+        engine_flags+=(--userns=keep-id)
+        if [[ "${TYPHOON_GPU}" == "1" ]]; then
+            engine_flags+=(--device nvidia.com/gpu=all --security-opt=label=disable)
+        fi
+    else
+        if [[ "${TYPHOON_GPU}" == "1" ]]; then
+            engine_flags+=(--gpus all)
+        fi
+    fi
+
+    "${ENGINE}" run --rm \
+        "${interactive_flag[@]}" \
+        "${engine_flags[@]}" \
+        -v "${REPO_ROOT}:/workspace" \
+        -v "${JULIA_DEPOT_VOLUME}:/depot" \
+        -e "TYPHOON_BACKEND=${TYPHOON_BACKEND}" \
+        -w /workspace \
+        "${IMAGE_NAME}" \
+        "$@"
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "${cmd}" in
+    image)
+        ensure_engine
+        "${ENGINE}" build -f "${REPO_ROOT}/Containerfile" -t "${IMAGE_NAME}" "${REPO_ROOT}"
+        ;;
+    bootstrap)
+        run_container julia --project=/workspace /workspace/scripts/bootstrap_env.jl
+        ;;
+    check-env)
+        run_container julia --project=/workspace /workspace/scripts/check_env.jl
+        ;;
+    shell)
+        run_container --interactive /bin/bash
+        ;;
+    test)
+        run_container julia --project=/workspace -e 'using Pkg; Pkg.test()'
+        ;;
+    test-unit)
+        run_container julia --project=/workspace test/runtests.jl unit
+        ;;
+    test-cred)
+        run_container julia --project=/workspace test/runtests.jl credibility
+        ;;
+    test-one)
+        target="${1:-test/unit/test_smoke.jl}"
+        run_container julia --project=/workspace -e "using Test, Typhoon; include(\"${target}\")"
+        ;;
+    test-mpi)
+        np="${1:-2}"
+        target="${2:-scripts/check_env.jl}"
+        run_container mpiexec -n "${np}" julia --project=/workspace "${target}"
+        ;;
+    exec)
+        run_container "$@"
+        ;;
+    clean-depot)
+        ensure_engine
+        "${ENGINE}" volume rm -f "${JULIA_DEPOT_VOLUME}"
+        ;;
+    help|-h|--help)
+        cat <<'EOF'
+Usage: ./scripts/typhoon <command> [args]
+
+Commands:
+  image                 Build the OCI container image (Containerfile)
+  bootstrap             Configure system MPI/HDF5 preferences and precompile Julia deps
+  check-env             Verify Julia, CUDA GPU, OpenMPI, and parallel HDF5 inside container
+  shell                 Open an interactive bash shell inside the container
+  test                  Run full Pkg.test() suite
+  test-unit             Run unit tests (test/unit/)
+  test-cred             Run credibility tests (test/credibility/)
+  test-one <file>       Run a single test file (default: test/unit/test_smoke.jl)
+  test-mpi [np] [file]  Run a Julia script under mpiexec (default: 2 scripts/check_env.jl)
+  exec <cmd...>         Run an arbitrary command inside the container
+  clean-depot           Remove the persistent Julia depot volume
+
+Environment overrides:
+  CONTAINER_ENGINE=docker|podman  TYPHOON_GPU=1|0  TYPHOON_BACKEND=auto|cuda|cpu
+EOF
+        ;;
+    *)
+        echo "Unknown command: ${cmd}. Run './scripts/typhoon help' for usage." >&2
+        exit 1
+        ;;
+esac
