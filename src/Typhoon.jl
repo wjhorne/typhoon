@@ -9,6 +9,7 @@ module Typhoon
 
 using Adapt
 using CUDA
+using HDF5
 using KernelAbstractions
 using LinearAlgebra
 using StaticArrays
@@ -21,10 +22,12 @@ export PolyhedronWorkspace, PolyhedronMetrics
 export init_bounding_boxes!, clip_batch_planes!, compute_polyhedron_metrics!
 export AbstractFluidSDF, EmptySDF, PlaneSDF, SphereObstacleSDF, CylinderDuctSDF, CylinderObstacleSDF, CompositeSDF
 export plane_sdf_from_point_normal, eval_sdf, count_curved_components
-export PortalPlane, portal_plane_from_point_normal, DomainBounds
+export PortalPlane, portal_plane_from_point_normal, AbstractDomain, DomainBounds, UnboundedDomain
 export periodic_box_domain, closed_box_domain, extruded_slab_domain, duct_domain
+export unbounded_domain, unbounded_slab_domain, unbounded_channel_domain
+export is_unbounded_x, is_unbounded_y, is_unbounded_z, has_unbounded_axis, estimate_cloud_spacing
 export domain_lengths, domain_volume, point_inside_domain_and_sdf
-export morton_encode_3d, compute_morton_keys!, SpatialGrid, build_spatial_grid
+export morton_encode_3d, compute_morton_keys!, compute_morton_keys_bounds!, compute_morton_keys_fixed!, SpatialGrid, build_spatial_grid
 export build_voronoi_cells!
 export FaceGraph, extract_face_graph, check_face_reciprocity, compute_csr_closure_residuals
 export compute_lloyd_velocity!, lloyd_relax_step!
@@ -33,6 +36,27 @@ export FaceTopologyStats, MovingVoronoiStep, interpolate_sdf
 export advance_generators!, classify_face_topology
 export reconcile_moving_voronoi_step, build_moving_voronoi_step
 export compute_gcl_residuals, advance_freestream_euler_step!, verify_freestream_preservation
+export IdealGasEOS, eos_cv, eos_cp, eos_kappa
+export eos_pressure, eos_total_energy, eos_sound_speed, eos_temperature
+export eos_specific_enthalpy, eos_total_enthalpy
+export EulerState, PrimitiveState, copy_state!, initialize_uniform_state!
+export set_primitive_state!, conserved_to_primitive!, compute_conserved_totals, compute_explicit_dt
+export AbstractOpenBC, UniformOpenBC, ZeroGradientOpenBC
+export AbstractWallBC, SlipAdiabaticWallBC, NoSlipAdiabaticWallBC, NoSlipIsothermalWallBC, CharacteristicWallBC
+export hllc_lm_flux, moving_wall_hllc_lm_flux
+export AbstractSlopeLimiter, FirstOrderLimiter, UnlimitedLimiter, BarthJespersenLimiter, VenkatakrishnanLimiter
+export PrimitiveGradients, PrimitiveLimiters, compute_wlsq_gradients!, compute_slope_limiters!
+export ExplicitFVConfig, ExplicitFVWorkspace, compute_explicit_face_fluxes!
+export advance_explicit_fv_step!, advance_explicit_fv_ssprk2!
+export build_static_voronoi_step, with_dt
+export smoothstep01, IMEXConfig, IMEXStepResult, IMEXWorkspace
+export compute_imex_sensors!, compute_imex_dt, apply_helmholtz_operator!, advance_imex_step!, advance_imex_rk2!
+export ActiveSetConfig, ActiveSetReference, ActiveSetState, ActiveSetAdaptStats
+export active_collar_radius, morton_poisson_disk_filter, update_virtual_ambient_sites!
+export bootstrap_active_collar, bootstrap_active_region
+export build_active_static_step, build_active_moving_step, commit_active_motion!
+export compute_perturbation_sensor!, cull_sliver_cells!, adapt_active_set!
+export VTK_CELL_TYPE_POLYHEDRON, write_vtkhdf_polyhedra
 
 include("backend.jl")
 include("solvers/pcg.jl")
@@ -44,5 +68,14 @@ include("geometry/voronoi.jl")
 include("geometry/csr_graph.jl")
 include("geometry/lloyd.jl")
 include("geometry/moving_voronoi.jl")
+include("physics/eos.jl")
+include("physics/boundary.jl")
+include("physics/riemann.jl")
+include("physics/reconstruction.jl")
+include("physics/fluxes.jl")
+include("physics/explicit_fv.jl")
+include("physics/imex.jl")
+include("geometry/active_set.jl")
+include("io/vtkhdf.jl")
 
 end

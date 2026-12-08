@@ -4,7 +4,7 @@ const FACE_PERIODIC = UInt8(2)
 const FACE_OPEN = UInt8(3)
 
 const DEFAULT_MAX_PLANES = Int32(64)
-const DEFAULT_MAX_VERTICES = Int32(128)
+const DEFAULT_MAX_VERTICES = Int32(192)
 
 """
     PolyhedronWorkspace{MaxP, MaxV, AF, AI, AU}
@@ -63,7 +63,7 @@ function PolyhedronWorkspace(
     mp = Int32(max_planes)
     mv = Int32(max_vertices)
     mp <= 64 || error("max_planes must be <= 64 for single-register plane bitmasks.")
-    mv <= 128 || error("max_vertices must be <= 128 for two-register vertex bitmasks.")
+    mv <= 256 || error("max_vertices must be <= 256 for four-register vertex bitmasks.")
 
     return PolyhedronWorkspace{Int(mp), Int(mv), typeof(zeros_device(backend, Float64, nc, mp)), typeof(zeros_device(backend, Int32, nc, mp)), typeof(zeros_device(backend, UInt8, nc, mp)), typeof(zeros_device(backend, Int32, nc)), typeof(zeros_device(backend, Float64, nc)), typeof(zeros_device(backend, Bool, nc))}(
         nc,
@@ -86,19 +86,39 @@ function PolyhedronWorkspace(
     )
 end
 
-@inline function bit_is_set(mask_lo::UInt64, mask_hi::UInt64, idx::Int32)
+@inline function bit_is_set(
+    m0::UInt64,
+    m1::UInt64,
+    m2::UInt64,
+    m3::UInt64,
+    idx::Int32,
+)
     if idx <= Int32(64)
-        return ((mask_lo >> (idx - Int32(1))) & UInt64(1)) != UInt64(0)
+        return ((m0 >> (idx - Int32(1))) & UInt64(1)) != UInt64(0)
+    elseif idx <= Int32(128)
+        return ((m1 >> (idx - Int32(65))) & UInt64(1)) != UInt64(0)
+    elseif idx <= Int32(192)
+        return ((m2 >> (idx - Int32(129))) & UInt64(1)) != UInt64(0)
     else
-        return ((mask_hi >> (idx - Int32(65))) & UInt64(1)) != UInt64(0)
+        return ((m3 >> (idx - Int32(193))) & UInt64(1)) != UInt64(0)
     end
 end
 
-@inline function set_bit(mask_lo::UInt64, mask_hi::UInt64, idx::Int32)
+@inline function set_bit(
+    m0::UInt64,
+    m1::UInt64,
+    m2::UInt64,
+    m3::UInt64,
+    idx::Int32,
+)
     if idx <= Int32(64)
-        return (mask_lo | (UInt64(1) << (idx - Int32(1))), mask_hi)
+        return (m0 | (UInt64(1) << (idx - Int32(1))), m1, m2, m3)
+    elseif idx <= Int32(128)
+        return (m0, m1 | (UInt64(1) << (idx - Int32(65))), m2, m3)
+    elseif idx <= Int32(192)
+        return (m0, m1, m2 | (UInt64(1) << (idx - Int32(129))), m3)
     else
-        return (mask_lo, mask_hi | (UInt64(1) << (idx - Int32(65))))
+        return (m0, m1, m2, m3 | (UInt64(1) << (idx - Int32(193))))
     end
 end
 
@@ -330,14 +350,16 @@ plane capacity was exceeded, or `Int32(2)` if vertex capacity was exceeded.
         nv = n_vertices[cell_idx]
         tol = 1.0e-12 * cell_scale[cell_idx]
 
-        clipped_lo = UInt64(0)
-        clipped_hi = UInt64(0)
+        clipped_0 = UInt64(0)
+        clipped_1 = UInt64(0)
+        clipped_2 = UInt64(0)
+        clipped_3 = UInt64(0)
         n_clipped = Int32(0)
 
         for v in Int32(1):nv
             s = nx * vert_x[cell_idx, v] + ny * vert_y[cell_idx, v] + nz * vert_z[cell_idx, v] + d
             if s > tol
-                clipped_lo, clipped_hi = set_bit(clipped_lo, clipped_hi, v)
+                clipped_0, clipped_1, clipped_2, clipped_3 = set_bit(clipped_0, clipped_1, clipped_2, clipped_3, v)
                 n_clipped += Int32(1)
             end
         end
@@ -383,7 +405,7 @@ plane capacity was exceeded, or `Int32(2)` if vertex capacity was exceeded.
 
         append_count = Int32(0)
         for v in Int32(1):nv
-            if !bit_is_set(clipped_lo, clipped_hi, v)
+            if !bit_is_set(clipped_0, clipped_1, clipped_2, clipped_3, v)
                 continue
             end
 
@@ -401,7 +423,7 @@ plane capacity was exceeded, or `Int32(2)` if vertex capacity was exceeded.
 
                 kept_twin = Int32(0)
                 for k in Int32(1):nv
-                    if bit_is_set(clipped_lo, clipped_hi, k)
+                    if bit_is_set(clipped_0, clipped_1, clipped_2, clipped_3, k)
                         continue
                     end
                     if triangle_has_directed_edge(
@@ -464,7 +486,7 @@ plane capacity was exceeded, or `Int32(2)` if vertex capacity was exceeded.
 
         write_idx = Int32(0)
         for v in Int32(1):nv
-            if !bit_is_set(clipped_lo, clipped_hi, v)
+            if !bit_is_set(clipped_0, clipped_1, clipped_2, clipped_3, v)
                 write_idx += Int32(1)
                 if write_idx != v
                     vert_x[cell_idx, write_idx] = vert_x[cell_idx, v]

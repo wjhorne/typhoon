@@ -44,6 +44,9 @@ struct MovingVoronoiStep{FG <: FaceGraph, VF <: AbstractVector{Float64}}
     vol_start::VF
     vol_mid::VF
     vol_end::VF
+    centroid_x_mid::VF
+    centroid_y_mid::VF
+    centroid_z_mid::VF
     graph_mid::FG
     face_swept_vol::VF
     face_wn::VF
@@ -153,9 +156,12 @@ end
     lo::Float64,
     hi::Float64,
     is_periodic::Bool,
+    is_unbounded::Bool,
     margin::Float64,
 )
-    if is_periodic
+    if is_unbounded
+        return val
+    elseif is_periodic
         return wrap_periodic_coord(val, lo, hi, true)
     else
         m = min(margin, 0.25 * (hi - lo))
@@ -164,16 +170,19 @@ end
 end
 
 @inline function project_point_into_fluid(
-    domain::DomainBounds,
+    domain::AbstractDomain,
     sdf::AbstractFluidSDF,
     x::Float64,
     y::Float64,
     z::Float64,
     margin::Float64,
 )
-    px = clamp_or_wrap_axis(x, domain.xmin, domain.xmax, domain.periodic_x, margin)
-    py = clamp_or_wrap_axis(y, domain.ymin, domain.ymax, domain.periodic_y, margin)
-    pz = clamp_or_wrap_axis(z, domain.zmin, domain.zmax, domain.periodic_z, margin)
+    ub_x = is_unbounded_x(domain)
+    ub_y = is_unbounded_y(domain)
+    ub_z = is_unbounded_z(domain)
+    px = clamp_or_wrap_axis(x, domain.xmin, domain.xmax, domain.periodic_x, ub_x, margin)
+    py = clamp_or_wrap_axis(y, domain.ymin, domain.ymax, domain.periodic_y, ub_y, margin)
+    pz = clamp_or_wrap_axis(z, domain.zmin, domain.zmax, domain.periodic_z, ub_z, margin)
 
     for _ in Int32(1):Int32(6)
         px, py, pz = project_extra_portals_point(domain.extra_portals, px, py, pz, margin)
@@ -184,9 +193,9 @@ end
             py += push * gy
             pz += push * gz
         end
-        px = clamp_or_wrap_axis(px, domain.xmin, domain.xmax, domain.periodic_x, margin)
-        py = clamp_or_wrap_axis(py, domain.ymin, domain.ymax, domain.periodic_y, margin)
-        pz = clamp_or_wrap_axis(pz, domain.zmin, domain.zmax, domain.periodic_z, margin)
+        px = clamp_or_wrap_axis(px, domain.xmin, domain.xmax, domain.periodic_x, ub_x, margin)
+        py = clamp_or_wrap_axis(py, domain.ymin, domain.ymax, domain.periodic_y, ub_y, margin)
+        pz = clamp_or_wrap_axis(pz, domain.zmin, domain.zmax, domain.periodic_z, ub_z, margin)
         if point_inside_domain_and_sdf(domain, sdf, px, py, pz)
             phi_check, _, _, _ = eval_sdf(sdf, px, py, pz)
             if phi_check >= 0.99 * margin
@@ -215,7 +224,7 @@ end
     @Const(vel_y),
     @Const(vel_z),
     dt::Float64,
-    domain::DomainBounds,
+    domain::AbstractDomain,
     sdf_mid::AbstractFluidSDF,
     sdf_end::AbstractFluidSDF,
     margin::Float64,
@@ -226,9 +235,9 @@ end
         y0 = gen_y_start[i]
         z0 = gen_z_start[i]
 
-        lx = domain.xmax - domain.xmin
-        ly = domain.ymax - domain.ymin
-        lz = domain.zmax - domain.zmin
+        lx = domain.periodic_x ? (domain.xmax - domain.xmin) : 1.0
+        ly = domain.periodic_y ? (domain.ymax - domain.ymin) : 1.0
+        lz = domain.periodic_z ? (domain.zmax - domain.zmin) : 1.0
 
         raw_dx = vel_x[i] * dt
         raw_dy = vel_y[i] * dt
@@ -292,7 +301,7 @@ function advance_generators!(
     vel_y::AbstractVector{Float64},
     vel_z::AbstractVector{Float64},
     dt::Float64,
-    domain::DomainBounds;
+    domain::AbstractDomain;
     sdf_mid::AbstractFluidSDF = EmptySDF(),
     sdf_end::AbstractFluidSDF = EmptySDF(),
     wall_margin::Float64 = 0.0,
@@ -301,7 +310,7 @@ function advance_generators!(
     n_cells = length(gen_x_start)
     n_cells == 0 && return nothing
     backend = KernelAbstractions.get_backend(gen_x_start)
-    h_est = cbrt(domain_volume(domain) / Float64(max(1, n_cells)))
+    h_est = estimate_cloud_spacing(gen_x_start, gen_y_start, gen_z_start, domain)
     margin = wall_margin > 0.0 ? wall_margin : 1.0e-3 * h_est
 
     advance_generators_velocity_kernel!(backend)(
@@ -681,6 +690,10 @@ end
     sdf_start::AbstractFluidSDF,
     sdf_mid::AbstractFluidSDF,
     sdf_end::AbstractFluidSDF,
+    has_ambient_frontier::Bool,
+    amb_vx::Float64,
+    amb_vy::Float64,
+    amb_vz::Float64,
 )
     f = Int32(@index(Global))
     @inbounds begin
@@ -747,9 +760,25 @@ end
             end
         else
             face_dist[f] = max(-d_loc, 1.0e-12 * cscale)
-            lap_weight[f] = 0.0
-            face_swept_vol[f] = 0.0
-            bnd_priority[f] = UInt8(2)
+            if has_ambient_frontier
+                d_bis = max(-2.0 * d_loc, 1.0e-12 * cscale)
+                inv_dt = 1.0 / dt
+                wxi = disp_x[owner] * inv_dt
+                wyi = disp_y[owner] * inv_dt
+                wzi = disp_z[owner] * inv_dt
+                mx = gen_x_mid[owner] + 0.5 * d_bis * nx
+                my = gen_y_mid[owner] + 0.5 * d_bis * ny
+                mz = gen_z_mid[owner] + 0.5 * d_bis * nz
+                wn_trans = 0.5 * ((wxi + amb_vx) * nx + (wyi + amb_vy) * ny + (wzi + amb_vz) * nz)
+                wn_rot = ((wxi - amb_vx) * (cx - mx) + (wyi - amb_vy) * (cy - my) + (wzi - amb_vz) * (cz - mz)) / d_bis
+                face_swept_vol[f] = dt * (wn_trans + wn_rot) * area
+                lap_weight[f] = area > 0.0 ? (area / d_bis) : 0.0
+                bnd_priority[f] = UInt8(5)
+            else
+                lap_weight[f] = 0.0
+                face_swept_vol[f] = 0.0
+                bnd_priority[f] = UInt8(2)
+            end
         end
     end
 end
@@ -840,7 +869,7 @@ end
             w = lap_weight[f]
             if w > 0.0
                 nbr = cell_face_sign[idx] > Int8(0) ? face_neighbor[f] : face_owner[f]
-                acc += w * (xc - x[nbr])
+                acc += nbr > Int32(0) ? w * (xc - x[nbr]) : w * xc
             end
         end
         y[c] = acc
@@ -862,7 +891,8 @@ end
         w = lap_weight[f]
         sv = face_swept_vol[f]
         if w > 0.0
-            sv += w * (psi[face_owner[f]] - psi[face_neighbor[f]])
+            nbr = face_neighbor[f]
+            sv += nbr > Int32(0) ? w * (psi[face_owner[f]] - psi[nbr]) : w * psi[face_owner[f]]
             face_swept_vol[f] = sv
         end
         a = face_area[f]
@@ -904,6 +934,8 @@ function reconcile_moving_voronoi_step(
     sdf_start::AbstractFluidSDF = EmptySDF(),
     sdf_mid::AbstractFluidSDF = sdf_start,
     sdf_end::AbstractFluidSDF = sdf_start,
+    has_ambient_frontier::Bool = false,
+    ambient_velocity::NTuple{3, Float64} = (0.0, 0.0, 0.0),
     pcg_rtol::Float64 = 1.0e-15,
     pcg_max_iters::Integer = 0,
 )
@@ -947,7 +979,11 @@ function reconcile_moving_voronoi_step(
             dt,
             sdf_start,
             sdf_mid,
-            sdf_end;
+            sdf_end,
+            has_ambient_frontier,
+            ambient_velocity[1],
+            ambient_velocity[2],
+            ambient_velocity[3];
             ndrange = n_faces,
         )
     end
@@ -966,8 +1002,10 @@ function reconcile_moving_voronoi_step(
         )
     end
 
+    use_spd_open = has_ambient_frontier && (graph_mid.n_open_faces > Int32(0))
+
     boundary_vol_correction = 0.0
-    if n_cells > 0 && n_faces > 0
+    if !use_spd_open && n_cells > 0 && n_faces > 0
         global_err = Float64(sum(rhs))
         max_prio = maximum(bnd_priority)
         if max_prio > UInt8(0) && abs(global_err) > 0.0
@@ -1045,7 +1083,7 @@ function reconcile_moving_voronoi_step(
             rtol = pcg_rtol,
             atol = 1.0e-15 * vol_scale,
             max_iters = max_it,
-            zero_mean = true,
+            zero_mean = !use_spd_open,
         )
     end
 
@@ -1095,6 +1133,9 @@ function reconcile_moving_voronoi_step(
         vol_start,
         copy(metrics_mid.volume),
         vol_end,
+        copy(metrics_mid.centroid_x),
+        copy(metrics_mid.centroid_y),
+        copy(metrics_mid.centroid_z),
         graph_mid,
         face_swept_vol,
         face_wn,
@@ -1121,13 +1162,18 @@ function build_moving_voronoi_step(
     vel_y::AbstractVector{Float64},
     vel_z::AbstractVector{Float64},
     dt::Float64,
-    domain::DomainBounds;
+    domain::AbstractDomain;
     sdf_start::AbstractFluidSDF = EmptySDF(),
     sdf_end::AbstractFluidSDF = sdf_start,
     sdf_mid::AbstractFluidSDF = interpolate_sdf(sdf_start, sdf_end, 0.5),
     wall_margin::Float64 = 0.0,
     mirror_band::Float64 = 0.0,
     target_per_cell::Float64 = 4.0,
+    ambient_x::Union{Nothing, AbstractVector{Float64}} = nothing,
+    ambient_y::Union{Nothing, AbstractVector{Float64}} = nothing,
+    ambient_z::Union{Nothing, AbstractVector{Float64}} = nothing,
+    ambient_velocity::NTuple{3, Float64} = (0.0, 0.0, 0.0),
+    init_radius::Float64 = 0.0,
     pcg_rtol::Float64 = 1.0e-15,
     pcg_max_iters::Integer = 0,
     max_planes::Integer = DEFAULT_MAX_PLANES,
@@ -1169,6 +1215,19 @@ function build_moving_voronoi_step(
         wall_margin = wall_margin,
     )
 
+    has_amb = ambient_x !== nothing && length(ambient_x) > 0
+    if has_amb && (ambient_velocity[1] != 0.0 || ambient_velocity[2] != 0.0 || ambient_velocity[3] != 0.0)
+        amb_x_mid = ambient_x .+ (0.5 * dt * ambient_velocity[1])
+        amb_y_mid = ambient_y .+ (0.5 * dt * ambient_velocity[2])
+        amb_z_mid = ambient_z .+ (0.5 * dt * ambient_velocity[3])
+        amb_x_end = ambient_x .+ (dt * ambient_velocity[1])
+        amb_y_end = ambient_y .+ (dt * ambient_velocity[2])
+        amb_z_end = ambient_z .+ (dt * ambient_velocity[3])
+    else
+        amb_x_mid, amb_y_mid, amb_z_mid = ambient_x, ambient_y, ambient_z
+        amb_x_end, amb_y_end, amb_z_end = ambient_x, ambient_y, ambient_z
+    end
+
     ws = PolyhedronWorkspace(backend, n_cells; max_planes = max_planes, max_vertices = max_vertices)
     metrics = PolyhedronMetrics(backend, n_cells; max_planes = max_planes)
     status = zeros_device(backend, Int32, n_cells)
@@ -1184,6 +1243,10 @@ function build_moving_voronoi_step(
         sdf = sdf_start,
         mirror_band = mirror_band,
         target_per_cell = target_per_cell,
+        ambient_x = ambient_x,
+        ambient_y = ambient_y,
+        ambient_z = ambient_z,
+        init_radius = init_radius,
     )
     Int(maximum(abs.(status))) == 0 || error("Start Voronoi construction reported non-zero status code.")
     vol_start = copy(metrics.volume)
@@ -1200,6 +1263,10 @@ function build_moving_voronoi_step(
         sdf = sdf_end,
         mirror_band = mirror_band,
         target_per_cell = target_per_cell,
+        ambient_x = amb_x_end,
+        ambient_y = amb_y_end,
+        ambient_z = amb_z_end,
+        init_radius = init_radius,
     )
     Int(maximum(abs.(status))) == 0 || error("End Voronoi construction reported non-zero status code.")
     vol_end = copy(metrics.volume)
@@ -1216,6 +1283,10 @@ function build_moving_voronoi_step(
         sdf = sdf_mid,
         mirror_band = mirror_band,
         target_per_cell = target_per_cell,
+        ambient_x = amb_x_mid,
+        ambient_y = amb_y_mid,
+        ambient_z = amb_z_mid,
+        init_radius = init_radius,
     )
     Int(maximum(abs.(status))) == 0 || error("Midpoint Voronoi construction reported non-zero status code.")
     graph_mid = extract_face_graph(ws, metrics)
@@ -1244,6 +1315,8 @@ function build_moving_voronoi_step(
         sdf_start = sdf_start,
         sdf_mid = sdf_mid,
         sdf_end = sdf_end,
+        has_ambient_frontier = has_amb,
+        ambient_velocity = ambient_velocity,
         pcg_rtol = pcg_rtol,
         pcg_max_iters = pcg_max_iters,
     )

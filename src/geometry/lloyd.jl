@@ -118,7 +118,7 @@ end
     @Const(centroid_z),
     @Const(max_radius_sq),
     @Const(volume),
-    domain::DomainBounds,
+    domain::AbstractDomain,
     sdf::AbstractFluidSDF,
     beta::Float64,
     max_step_fraction::Float64,
@@ -174,7 +174,7 @@ function lloyd_relax_step!(
     gen_y::AbstractVector{Float64},
     gen_z::AbstractVector{Float64},
     metrics::PolyhedronMetrics,
-    domain::DomainBounds;
+    domain::AbstractDomain;
     sdf::AbstractFluidSDF = EmptySDF(),
     beta::Float64 = 0.5,
     max_step_fraction::Float64 = 0.5,

@@ -43,38 +43,116 @@ end
     end
 end
 
+@kernel function compute_morton_keys_fixed_kernel!(
+    keys,
+    @Const(px),
+    @Const(py),
+    @Const(pz),
+    inv_q::Float64,
+)
+    idx = Int32(@index(Global))
+    @inbounds begin
+        ix = UInt32(mod(floor(Int64, px[idx] * inv_q) + Int64(1048576), Int64(2097152)))
+        iy = UInt32(mod(floor(Int64, py[idx] * inv_q) + Int64(1048576), Int64(2097152)))
+        iz = UInt32(mod(floor(Int64, pz[idx] * inv_q) + Int64(1048576), Int64(2097152)))
+        keys[idx] = morton_encode_3d(ix, iy, iz)
+    end
+end
+
+"""
+    compute_morton_keys_fixed!(keys, px, py, pz, quantum)
+
+Compute translation-invariant 64-bit 3D Morton Z-order keys on-device using a
+world-fixed coordinate grid spacing `quantum`, so adding or removing distant
+points never shifts Morton priorities on stationary regions of an unbounded
+active set.
+"""
+function compute_morton_keys_fixed!(
+    keys::AbstractVector{UInt64},
+    px::AbstractVector{Float64},
+    py::AbstractVector{Float64},
+    pz::AbstractVector{Float64},
+    quantum::Float64,
+)
+    n = length(px)
+    n == 0 && return nothing
+    quantum > 0.0 || error("compute_morton_keys_fixed! requires quantum > 0.")
+    backend = KernelAbstractions.get_backend(keys)
+    compute_morton_keys_fixed_kernel!(backend)(
+        keys,
+        px,
+        py,
+        pz,
+        1.0 / quantum;
+        ndrange = n,
+    )
+    return nothing
+end
+
+"""
+    compute_morton_keys_bounds!(keys, px, py, pz, xmin, ymin, zmin, lx, ly, lz)
+
+Compute 64-bit 3D Morton Z-order keys on-device for point coordinates
+`(px, py, pz)` normalized against the explicit bounding box
+`[xmin, xmin + lx] x [ymin, ymin + ly] x [zmin, zmin + lz]`.
+"""
+function compute_morton_keys_bounds!(
+    keys::AbstractVector{UInt64},
+    px::AbstractVector{Float64},
+    py::AbstractVector{Float64},
+    pz::AbstractVector{Float64},
+    xmin::Float64,
+    ymin::Float64,
+    zmin::Float64,
+    lx::Float64,
+    ly::Float64,
+    lz::Float64,
+)
+    n = length(px)
+    n == 0 && return nothing
+    backend = KernelAbstractions.get_backend(keys)
+    compute_morton_keys_kernel!(backend)(
+        keys,
+        px,
+        py,
+        pz,
+        xmin,
+        ymin,
+        zmin,
+        1.0 / max(lx, 1.0e-30),
+        1.0 / max(ly, 1.0e-30),
+        1.0 / max(lz, 1.0e-30);
+        ndrange = n,
+    )
+    return nothing
+end
+
 """
     compute_morton_keys!(keys, px, py, pz, domain)
 
 Compute 64-bit 3D Morton Z-order keys on-device for point coordinates
-`(px, py, pz)` normalized against `domain`.
+`(px, py, pz)` normalized against `domain` (auto-fitting unbounded axes to the
+point cloud bounding box).
 """
 function compute_morton_keys!(
     keys::AbstractVector{UInt64},
     px::AbstractVector{Float64},
     py::AbstractVector{Float64},
     pz::AbstractVector{Float64},
-    domain::DomainBounds,
+    domain::AbstractDomain,
 )
     n = length(px)
     n == 0 && return nothing
-    lx, ly, lz = domain_lengths(domain)
-    backend = KernelAbstractions.get_backend(keys)
-    kernel = compute_morton_keys_kernel!(backend)
-    kernel(
-        keys,
-        px,
-        py,
-        pz,
-        domain.xmin,
-        domain.ymin,
-        domain.zmin,
-        1.0 / lx,
-        1.0 / ly,
-        1.0 / lz;
-        ndrange = n,
-    )
-    return nothing
+    xmin = is_unbounded_x(domain) ? Float64(minimum(px)) : domain.xmin
+    xmax = is_unbounded_x(domain) ? Float64(maximum(px)) : domain.xmax
+    ymin = is_unbounded_y(domain) ? Float64(minimum(py)) : domain.ymin
+    ymax = is_unbounded_y(domain) ? Float64(maximum(py)) : domain.ymax
+    zmin = is_unbounded_z(domain) ? Float64(minimum(pz)) : domain.zmin
+    zmax = is_unbounded_z(domain) ? Float64(maximum(pz)) : domain.zmax
+    lx = max(xmax - xmin, 1.0e-12)
+    ly = max(ymax - ymin, 1.0e-12)
+    lz = max(zmax - zmin, 1.0e-12)
+    return compute_morton_keys_bounds!(keys, px, py, pz, xmin, ymin, zmin, lx, ly, lz)
 end
 
 """
@@ -205,20 +283,25 @@ function build_spatial_grid(
     px::AbstractVector{Float64},
     py::AbstractVector{Float64},
     pz::AbstractVector{Float64},
-    domain::DomainBounds;
+    domain::AbstractDomain;
     target_per_cell::Float64 = 4.0,
     max_buckets::Integer = 0,
 )
     n_points = length(px)
 
     if n_points == 0
-        lx, ly, lz = domain_lengths(domain)
+        lx = is_unbounded_x(domain) ? 1.0 : (domain.xmax - domain.xmin)
+        ly = is_unbounded_y(domain) ? 1.0 : (domain.ymax - domain.ymin)
+        lz = is_unbounded_z(domain) ? 1.0 : (domain.zmax - domain.zmin)
+        gxmin0 = is_unbounded_x(domain) ? 0.0 : domain.xmin
+        gymin0 = is_unbounded_y(domain) ? 0.0 : domain.ymin
+        gzmin0 = is_unbounded_z(domain) ? 0.0 : domain.zmin
         bucket_start = zeros_device(backend, Int32, 1)
         bucket_end = zeros_device(backend, Int32, 1)
         init_empty_ranges_kernel!(backend)(bucket_start, bucket_end; ndrange = 1)
         return SpatialGrid(
-            domain.xmin, domain.ymin, domain.zmin,
-            domain.xmax, domain.ymax, domain.zmax,
+            gxmin0, gymin0, gzmin0,
+            gxmin0 + lx, gymin0 + ly, gzmin0 + lz,
             lx, ly, lz,
             1.0 / lx, 1.0 / ly, 1.0 / lz,
             Int32(1), Int32(1), Int32(1),
@@ -232,9 +315,16 @@ function build_spatial_grid(
 
     if domain.periodic_x
         gxmin, gxmax = domain.xmin, domain.xmax
+    elseif is_unbounded_x(domain)
+        px_min = Float64(minimum(px))
+        px_max = Float64(maximum(px))
+        span_x = px_max - px_min
+        pad_x = span_x > 1.0e-12 ? 1.0e-9 * max(span_x, 1.0) : 0.5
+        gxmin = px_min - pad_x
+        gxmax = px_max + pad_x
     else
-        px_min = minimum(px)
-        px_max = maximum(px)
+        px_min = Float64(minimum(px))
+        px_max = Float64(maximum(px))
         gxmin = min(domain.xmin, px_min)
         gxmax = max(domain.xmax, px_max)
         pad_x = 1.0e-12 * max(gxmax - gxmin, 1.0)
@@ -244,9 +334,16 @@ function build_spatial_grid(
 
     if domain.periodic_y
         gymin, gymax = domain.ymin, domain.ymax
+    elseif is_unbounded_y(domain)
+        py_min = Float64(minimum(py))
+        py_max = Float64(maximum(py))
+        span_y = py_max - py_min
+        pad_y = span_y > 1.0e-12 ? 1.0e-9 * max(span_y, 1.0) : 0.5
+        gymin = py_min - pad_y
+        gymax = py_max + pad_y
     else
-        py_min = minimum(py)
-        py_max = maximum(py)
+        py_min = Float64(minimum(py))
+        py_max = Float64(maximum(py))
         gymin = min(domain.ymin, py_min)
         gymax = max(domain.ymax, py_max)
         pad_y = 1.0e-12 * max(gymax - gymin, 1.0)
@@ -256,9 +353,16 @@ function build_spatial_grid(
 
     if domain.periodic_z
         gzmin, gzmax = domain.zmin, domain.zmax
+    elseif is_unbounded_z(domain)
+        pz_min = Float64(minimum(pz))
+        pz_max = Float64(maximum(pz))
+        span_z = pz_max - pz_min
+        pad_z = span_z > 1.0e-12 ? 1.0e-9 * max(span_z, 1.0) : 0.5
+        gzmin = pz_min - pad_z
+        gzmax = pz_max + pad_z
     else
-        pz_min = minimum(pz)
-        pz_max = maximum(pz)
+        pz_min = Float64(minimum(pz))
+        pz_max = Float64(maximum(pz))
         gzmin = min(domain.zmin, pz_min)
         gzmax = max(domain.zmax, pz_max)
         pad_z = 1.0e-12 * max(gzmax - gzmin, 1.0)

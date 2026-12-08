@@ -188,13 +188,22 @@ function portal_plane_from_point_normal(
 end
 
 """
-    DomainBounds{P <: Tuple}
+    AbstractDomain
+
+Abstract supertype for GPU-compatible (`isbits`) 3D computational domain
+descriptors, supporting bounded (`DomainBounds`) and zero-outer-box unbounded
+(`UnboundedDomain`) geometries.
+"""
+abstract type AbstractDomain end
+
+"""
+    DomainBounds{P <: Tuple} <: AbstractDomain
 
 Axis-aligned 3D computational domain `[xmin, xmax] x [ymin, ymax] x [zmin, zmax]`
 with per-face boundary tags (`FACE_SOLID_WALL`, `FACE_PERIODIC`, or `FACE_OPEN`)
 and an optional tuple of additional planar `PortalPlane` boundaries.
 """
-struct DomainBounds{P <: Tuple}
+struct DomainBounds{P <: Tuple} <: AbstractDomain
     xmin::Float64
     xmax::Float64
     ymin::Float64
@@ -386,8 +395,136 @@ function duct_domain(
     end
 end
 
-@inline domain_lengths(d::DomainBounds) = (d.xmax - d.xmin, d.ymax - d.ymin, d.zmax - d.zmin)
-@inline domain_volume(d::DomainBounds) = (d.xmax - d.xmin) * (d.ymax - d.ymin) * (d.zmax - d.zmin)
+"""
+    UnboundedDomain{P <: Tuple} <: AbstractDomain
+
+Zero-outer-box 3D domain descriptor where one or more coordinate axes are
+strictly unbounded (`unbounded_x`, `unbounded_y`, `unbounded_z`). Non-unbounded
+axes may be periodic (e.g., thin extruded 3D slabs) or bounded by planar
+portals/walls, and optional `extra_portals` may clip additional global
+half-spaces.
+"""
+struct UnboundedDomain{P <: Tuple} <: AbstractDomain
+    unbounded_x::Bool
+    unbounded_y::Bool
+    unbounded_z::Bool
+    xmin::Float64
+    xmax::Float64
+    ymin::Float64
+    ymax::Float64
+    zmin::Float64
+    zmax::Float64
+    tag_xmin::UInt8
+    tag_xmax::UInt8
+    tag_ymin::UInt8
+    tag_ymax::UInt8
+    tag_zmin::UInt8
+    tag_zmax::UInt8
+    periodic_x::Bool
+    periodic_y::Bool
+    periodic_z::Bool
+    extra_portals::P
+end
+
+"""
+    unbounded_domain(; extra_portals=())
+
+Create a fully unbounded 3D domain with zero outer bounding box.
+"""
+function unbounded_domain(; extra_portals::Tuple = ())
+    return UnboundedDomain{typeof(extra_portals)}(
+        true, true, true,
+        -Inf, Inf, -Inf, Inf, -Inf, Inf,
+        FACE_OPEN, FACE_OPEN, FACE_OPEN, FACE_OPEN, FACE_OPEN, FACE_OPEN,
+        false, false, false,
+        extra_portals,
+    )
+end
+
+"""
+    unbounded_slab_domain(zmin, zmax; z_tag=FACE_PERIODIC, extra_portals=())
+
+Create an extruded 3D slab domain that is strictly unbounded in `x` and `y` and
+bounded (typically `FACE_PERIODIC` or `FACE_SOLID_WALL`) on `z in [zmin, zmax]`.
+"""
+function unbounded_slab_domain(
+    zmin::Real,
+    zmax::Real;
+    z_tag::UInt8 = FACE_PERIODIC,
+    extra_portals::Tuple = (),
+)
+    Float64(zmax) > Float64(zmin) || error("unbounded_slab_domain requires zmax > zmin.")
+    pz = z_tag == FACE_PERIODIC
+    return UnboundedDomain{typeof(extra_portals)}(
+        true, true, false,
+        -Inf, Inf, -Inf, Inf, Float64(zmin), Float64(zmax),
+        FACE_OPEN, FACE_OPEN, FACE_OPEN, FACE_OPEN, z_tag, z_tag,
+        false, false, pz,
+        extra_portals,
+    )
+end
+
+"""
+    unbounded_channel_domain(ymin, ymax, zmin, zmax; y_tag=FACE_SOLID_WALL, z_tag=FACE_PERIODIC, extra_portals=())
+
+Create a 3D channel domain that is strictly unbounded along `x` and bounded
+along `y in [ymin, ymax]` and `z in [zmin, zmax]`.
+"""
+function unbounded_channel_domain(
+    ymin::Real,
+    ymax::Real,
+    zmin::Real,
+    zmax::Real;
+    y_tag::UInt8 = FACE_SOLID_WALL,
+    z_tag::UInt8 = FACE_PERIODIC,
+    extra_portals::Tuple = (),
+)
+    Float64(ymax) > Float64(ymin) || error("unbounded_channel_domain requires ymax > ymin.")
+    Float64(zmax) > Float64(zmin) || error("unbounded_channel_domain requires zmax > zmin.")
+    py = y_tag == FACE_PERIODIC
+    pz = z_tag == FACE_PERIODIC
+    return UnboundedDomain{typeof(extra_portals)}(
+        true, false, false,
+        -Inf, Inf, Float64(ymin), Float64(ymax), Float64(zmin), Float64(zmax),
+        FACE_OPEN, FACE_OPEN, y_tag, y_tag, z_tag, z_tag,
+        false, py, pz,
+        extra_portals,
+    )
+end
+
+@inline is_unbounded_x(::DomainBounds) = false
+@inline is_unbounded_y(::DomainBounds) = false
+@inline is_unbounded_z(::DomainBounds) = false
+@inline is_unbounded_x(d::UnboundedDomain) = d.unbounded_x
+@inline is_unbounded_y(d::UnboundedDomain) = d.unbounded_y
+@inline is_unbounded_z(d::UnboundedDomain) = d.unbounded_z
+@inline has_unbounded_axis(d::AbstractDomain) = is_unbounded_x(d) || is_unbounded_y(d) || is_unbounded_z(d)
+
+@inline domain_lengths(d::AbstractDomain) = (d.xmax - d.xmin, d.ymax - d.ymin, d.zmax - d.zmin)
+@inline domain_volume(d::AbstractDomain) = (d.xmax - d.xmin) * (d.ymax - d.ymin) * (d.zmax - d.zmin)
+
+"""
+    estimate_cloud_spacing(gen_x, gen_y, gen_z, domain) -> Float64
+
+Estimate a finite characteristic generator spacing `h_est` from `domain` when
+bounded, or from the active point cloud bounding box when `domain` has any
+unbounded axes.
+"""
+function estimate_cloud_spacing(
+    gen_x::AbstractVector{Float64},
+    gen_y::AbstractVector{Float64},
+    gen_z::AbstractVector{Float64},
+    domain::AbstractDomain,
+)
+    n = max(1, length(gen_x))
+    if !has_unbounded_axis(domain)
+        return cbrt(domain_volume(domain) / Float64(n))
+    end
+    lx = is_unbounded_x(domain) ? max(Float64(maximum(gen_x)) - Float64(minimum(gen_x)), 1.0e-3) : (domain.xmax - domain.xmin)
+    ly = is_unbounded_y(domain) ? max(Float64(maximum(gen_y)) - Float64(minimum(gen_y)), 1.0e-3) : (domain.ymax - domain.ymin)
+    lz = is_unbounded_z(domain) ? max(Float64(maximum(gen_z)) - Float64(minimum(gen_z)), 1.0e-3) : (domain.zmax - domain.zmin)
+    return cbrt((lx * ly * lz) / Float64(n))
+end
 
 @inline is_planar_sdf(::EmptySDF) = true
 @inline is_planar_sdf(::PlaneSDF) = true
@@ -533,19 +670,19 @@ end
 end
 
 @inline function point_inside_domain_and_sdf(
-    domain::DomainBounds,
+    domain::AbstractDomain,
     sdf::AbstractFluidSDF,
     x::Float64,
     y::Float64,
     z::Float64,
 )
-    if !domain.periodic_x && (x <= domain.xmin || x >= domain.xmax)
+    if !is_unbounded_x(domain) && !domain.periodic_x && (x <= domain.xmin || x >= domain.xmax)
         return false
     end
-    if !domain.periodic_y && (y <= domain.ymin || y >= domain.ymax)
+    if !is_unbounded_y(domain) && !domain.periodic_y && (y <= domain.ymin || y >= domain.ymax)
         return false
     end
-    if !domain.periodic_z && (z <= domain.zmin || z >= domain.zmax)
+    if !is_unbounded_z(domain) && !domain.periodic_z && (z <= domain.zmin || z >= domain.zmax)
         return false
     end
     if !_point_inside_extra_portals(domain.extra_portals, x, y, z)

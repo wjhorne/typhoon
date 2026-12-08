@@ -88,7 +88,7 @@ end
 end
 
 """
-    solve_pcg!(x, apply_A!, b, diag, ws; rtol=1.0e-14, atol=1.0e-15, max_iters=1000, zero_mean=false) -> PCGResult
+    solve_pcg!(x, apply_A!, b, diag, ws; rtol=1.0e-14, atol=1.0e-15, max_iters=1000, zero_mean=false, warm_start=false) -> PCGResult
 
 Solve a symmetric positive (semi-)definite linear system `A x = b` on-device
 using Jacobi-preconditioned Conjugate Gradient with operator callback
@@ -97,7 +97,8 @@ using Jacobi-preconditioned Conjugate Gradient with operator callback
 When `zero_mean=true` (for singular graph Laplacians whose nullspace is the
 constant mode on active rows with `diag[i] > 0`), the symmetric projected
 preconditioner `P M^{-1} P` is applied so iterates remain orthogonal to the
-constant nullspace without floating-point drift.
+constant nullspace without floating-point drift. When `warm_start=true`, the
+incoming contents of `x` are used as the initial guess instead of zero.
 """
 function solve_pcg!(
     x::AbstractVector{Float64},
@@ -109,6 +110,7 @@ function solve_pcg!(
     atol::Float64 = 1.0e-15,
     max_iters::Integer = 1000,
     zero_mean::Bool = false,
+    warm_start::Bool = false,
 ) where {F}
     n = length(x)
     if n == 0
@@ -123,16 +125,31 @@ function solve_pcg!(
         n_active = Int(sum(active_flags))
     end
 
-    fill!(x, 0.0)
     copyto!(ws.r, b)
     if zero_mean
         project_active_zero_mean!(backend, ws.r, diag, n_active)
     end
+    b_norm = sqrt(max(0.0, Float64(dot(ws.r, ws.r))))
+
+    if warm_start
+        if zero_mean
+            project_active_zero_mean!(backend, x, diag, n_active)
+        end
+        apply_A!(ws.ap, x)
+        pcg_axpy_kernel!(backend)(ws.r, ws.ap, -1.0; ndrange = n)
+        if zero_mean
+            project_active_zero_mean!(backend, ws.r, diag, n_active)
+        end
+    else
+        fill!(x, 0.0)
+    end
 
     r_norm0 = sqrt(max(0.0, Float64(dot(ws.r, ws.r))))
-    tol = max(atol, rtol * r_norm0)
+    ref_norm = max(b_norm, r_norm0)
+    tol = max(atol, rtol * ref_norm)
     if r_norm0 <= tol
-        return PCGResult(true, Int32(0), r_norm0, r_norm0, 0.0)
+        rel = ref_norm > 0.0 ? (r_norm0 / ref_norm) : 0.0
+        return PCGResult(true, Int32(0), r_norm0, r_norm0, rel)
     end
 
     pcg_jacobi_precond_kernel!(backend)(ws.z, ws.r, diag; ndrange = n)
@@ -170,7 +187,7 @@ function solve_pcg!(
             if zero_mean
                 project_active_zero_mean!(backend, x, diag, n_active)
             end
-            rel = r_norm0 > 0.0 ? (r_norm / r_norm0) : 0.0
+            rel = ref_norm > 0.0 ? (r_norm / ref_norm) : 0.0
             return PCGResult(true, iters_done, r_norm0, r_norm, rel)
         end
 
@@ -191,6 +208,6 @@ function solve_pcg!(
     if zero_mean
         project_active_zero_mean!(backend, x, diag, n_active)
     end
-    rel = r_norm0 > 0.0 ? (r_norm / r_norm0) : 0.0
+    rel = ref_norm > 0.0 ? (r_norm / ref_norm) : 0.0
     return PCGResult(r_norm <= tol, iters_done, r_norm0, r_norm, rel)
 end
