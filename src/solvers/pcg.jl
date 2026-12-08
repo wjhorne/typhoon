@@ -1,0 +1,196 @@
+"""
+    PCGResult
+
+Convergence summary returned by `solve_pcg!`.
+"""
+struct PCGResult
+    converged::Bool
+    iterations::Int32
+    initial_residual::Float64
+    final_residual::Float64
+    relative_residual::Float64
+end
+
+"""
+    PCGWorkspace{VF}
+
+Reusable device-resident vector workspace for matrix-free or CSR
+Preconditioned Conjugate Gradient (`solve_pcg!`).
+"""
+struct PCGWorkspace{VF <: AbstractVector{Float64}}
+    n::Int32
+    r::VF
+    z::VF
+    p::VF
+    ap::VF
+end
+
+"""
+    PCGWorkspace(backend, n)
+
+Allocate a `PCGWorkspace` of length `n` on `backend`.
+"""
+function PCGWorkspace(backend, n::Integer)
+    n32 = Int32(n)
+    r = zeros_device(backend, Float64, n32)
+    z = zeros_device(backend, Float64, n32)
+    p = zeros_device(backend, Float64, n32)
+    ap = zeros_device(backend, Float64, n32)
+    return PCGWorkspace{typeof(r)}(n32, r, z, p, ap)
+end
+
+@kernel function pcg_axpy_kernel!(y, @Const(x), alpha::Float64)
+    i = Int32(@index(Global))
+    @inbounds y[i] += alpha * x[i]
+end
+
+@kernel function pcg_xpay_kernel!(p, @Const(z), beta::Float64)
+    i = Int32(@index(Global))
+    @inbounds p[i] = z[i] + beta * p[i]
+end
+
+@kernel function pcg_jacobi_precond_kernel!(z, @Const(r), @Const(diag))
+    i = Int32(@index(Global))
+    @inbounds begin
+        d = diag[i]
+        z[i] = d > 0.0 ? (r[i] / d) : 0.0
+    end
+end
+
+@kernel function pcg_subtract_active_mean_kernel!(v, @Const(diag), mean_val::Float64)
+    i = Int32(@index(Global))
+    @inbounds begin
+        if diag[i] > 0.0
+            v[i] -= mean_val
+        else
+            v[i] = 0.0
+        end
+    end
+end
+
+@kernel function pcg_count_active_kernel!(flags, @Const(diag))
+    i = Int32(@index(Global))
+    @inbounds flags[i] = diag[i] > 0.0 ? Int32(1) : Int32(0)
+end
+
+@inline function project_active_zero_mean!(
+    backend,
+    v::AbstractVector{Float64},
+    diag::AbstractVector{Float64},
+    n_active::Int,
+)
+    if n_active <= 0
+        return nothing
+    end
+    mean_val = Float64(sum(v)) / Float64(n_active)
+    pcg_subtract_active_mean_kernel!(backend)(v, diag, mean_val; ndrange = length(v))
+    return nothing
+end
+
+"""
+    solve_pcg!(x, apply_A!, b, diag, ws; rtol=1.0e-14, atol=1.0e-15, max_iters=1000, zero_mean=false) -> PCGResult
+
+Solve a symmetric positive (semi-)definite linear system `A x = b` on-device
+using Jacobi-preconditioned Conjugate Gradient with operator callback
+`apply_A!(y, v)` and positive diagonal entries `diag`.
+
+When `zero_mean=true` (for singular graph Laplacians whose nullspace is the
+constant mode on active rows with `diag[i] > 0`), the symmetric projected
+preconditioner `P M^{-1} P` is applied so iterates remain orthogonal to the
+constant nullspace without floating-point drift.
+"""
+function solve_pcg!(
+    x::AbstractVector{Float64},
+    apply_A!::F,
+    b::AbstractVector{Float64},
+    diag::AbstractVector{Float64},
+    ws::PCGWorkspace;
+    rtol::Float64 = 1.0e-14,
+    atol::Float64 = 1.0e-15,
+    max_iters::Integer = 1000,
+    zero_mean::Bool = false,
+) where {F}
+    n = length(x)
+    if n == 0
+        return PCGResult(true, Int32(0), 0.0, 0.0, 0.0)
+    end
+    backend = KernelAbstractions.get_backend(x)
+
+    n_active = n
+    if zero_mean
+        active_flags = allocate_device(backend, Int32, n)
+        pcg_count_active_kernel!(backend)(active_flags, diag; ndrange = n)
+        n_active = Int(sum(active_flags))
+    end
+
+    fill!(x, 0.0)
+    copyto!(ws.r, b)
+    if zero_mean
+        project_active_zero_mean!(backend, ws.r, diag, n_active)
+    end
+
+    r_norm0 = sqrt(max(0.0, Float64(dot(ws.r, ws.r))))
+    tol = max(atol, rtol * r_norm0)
+    if r_norm0 <= tol
+        return PCGResult(true, Int32(0), r_norm0, r_norm0, 0.0)
+    end
+
+    pcg_jacobi_precond_kernel!(backend)(ws.z, ws.r, diag; ndrange = n)
+    if zero_mean
+        project_active_zero_mean!(backend, ws.z, diag, n_active)
+    end
+    copyto!(ws.p, ws.z)
+
+    rz = Float64(dot(ws.r, ws.z))
+    if rz <= 0.0
+        return PCGResult(r_norm0 <= tol, Int32(0), r_norm0, r_norm0, 1.0)
+    end
+
+    r_norm = r_norm0
+    iters_done = Int32(0)
+
+    for iter in Int32(1):Int32(max_iters)
+        iters_done = iter
+        apply_A!(ws.ap, ws.p)
+        pAp = Float64(dot(ws.p, ws.ap))
+        if pAp <= 1.0e-300
+            break
+        end
+
+        alpha = rz / pAp
+        pcg_axpy_kernel!(backend)(x, ws.p, alpha; ndrange = n)
+        pcg_axpy_kernel!(backend)(ws.r, ws.ap, -alpha; ndrange = n)
+
+        if zero_mean && (iter % Int32(32) == Int32(0))
+            project_active_zero_mean!(backend, ws.r, diag, n_active)
+        end
+
+        r_norm = sqrt(max(0.0, Float64(dot(ws.r, ws.r))))
+        if r_norm <= tol
+            if zero_mean
+                project_active_zero_mean!(backend, x, diag, n_active)
+            end
+            rel = r_norm0 > 0.0 ? (r_norm / r_norm0) : 0.0
+            return PCGResult(true, iters_done, r_norm0, r_norm, rel)
+        end
+
+        pcg_jacobi_precond_kernel!(backend)(ws.z, ws.r, diag; ndrange = n)
+        if zero_mean
+            project_active_zero_mean!(backend, ws.z, diag, n_active)
+        end
+
+        rz_new = Float64(dot(ws.r, ws.z))
+        if rz_new <= 0.0
+            break
+        end
+        beta = rz_new / rz
+        pcg_xpay_kernel!(backend)(ws.p, ws.z, beta; ndrange = n)
+        rz = rz_new
+    end
+
+    if zero_mean
+        project_active_zero_mean!(backend, x, diag, n_active)
+    end
+    rel = r_norm0 > 0.0 ? (r_norm / r_norm0) : 0.0
+    return PCGResult(r_norm <= tol, iters_done, r_norm0, r_norm, rel)
+end

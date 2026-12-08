@@ -28,8 +28,14 @@ export morton_encode_3d, compute_morton_keys!, SpatialGrid, build_spatial_grid
 export build_voronoi_cells!
 export FaceGraph, extract_face_graph, check_face_reciprocity, compute_csr_closure_residuals
 export compute_lloyd_velocity!, lloyd_relax_step!
+export PCGResult, PCGWorkspace, solve_pcg!
+export FaceTopologyStats, MovingVoronoiStep, interpolate_sdf
+export advance_generators!, classify_face_topology
+export reconcile_moving_voronoi_step, build_moving_voronoi_step
+export compute_gcl_residuals, advance_freestream_euler_step!, verify_freestream_preservation
 
 include("backend.jl")
+include("solvers/pcg.jl")
 include("geometry/polyhedron.jl")
 include("geometry/metrics.jl")
 include("geometry/sdf.jl")
@@ -37,5 +43,6 @@ include("geometry/spatial_hash.jl")
 include("geometry/voronoi.jl")
 include("geometry/csr_graph.jl")
 include("geometry/lloyd.jl")
+include("geometry/moving_voronoi.jl")
 
 end
