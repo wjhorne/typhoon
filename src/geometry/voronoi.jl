@@ -1,0 +1,737 @@
+"""
+    init_box_bounds_cell!(..., cell_idx, lo_x, hi_x, lo_y, hi_y, lo_z, hi_z, ...)
+
+Initialize cell `cell_idx` in `PolyhedronWorkspace` as an axis-aligned box
+`[lo_x, hi_x] x [lo_y, hi_y] x [lo_z, hi_z]` in local generator-centered
+coordinates with per-face tags and neighbor IDs.
+"""
+@inline function init_box_bounds_cell!(
+    plane_nx,
+    plane_ny,
+    plane_nz,
+    plane_d,
+    plane_neighbor,
+    plane_tag,
+    n_planes,
+    vert_x,
+    vert_y,
+    vert_z,
+    vert_p1,
+    vert_p2,
+    vert_p3,
+    n_vertices,
+    cell_scale,
+    is_empty,
+    cell_idx::Int32,
+    lo_x::Float64,
+    hi_x::Float64,
+    lo_y::Float64,
+    hi_y::Float64,
+    lo_z::Float64,
+    hi_z::Float64,
+    tag_xmin::UInt8,
+    tag_xmax::UInt8,
+    tag_ymin::UInt8,
+    tag_ymax::UInt8,
+    tag_zmin::UInt8,
+    tag_zmax::UInt8,
+    nbr_xmin::Int32,
+    nbr_xmax::Int32,
+    nbr_ymin::Int32,
+    nbr_ymax::Int32,
+    nbr_zmin::Int32,
+    nbr_zmax::Int32,
+)
+    @inbounds begin
+        plane_nx[cell_idx, 1] = -1.0; plane_ny[cell_idx, 1] =  0.0; plane_nz[cell_idx, 1] =  0.0; plane_d[cell_idx, 1] =  lo_x
+        plane_nx[cell_idx, 2] =  1.0; plane_ny[cell_idx, 2] =  0.0; plane_nz[cell_idx, 2] =  0.0; plane_d[cell_idx, 2] = -hi_x
+        plane_nx[cell_idx, 3] =  0.0; plane_ny[cell_idx, 3] = -1.0; plane_nz[cell_idx, 3] =  0.0; plane_d[cell_idx, 3] =  lo_y
+        plane_nx[cell_idx, 4] =  0.0; plane_ny[cell_idx, 4] =  1.0; plane_nz[cell_idx, 4] =  0.0; plane_d[cell_idx, 4] = -hi_y
+        plane_nx[cell_idx, 5] =  0.0; plane_ny[cell_idx, 5] =  0.0; plane_nz[cell_idx, 5] = -1.0; plane_d[cell_idx, 5] =  lo_z
+        plane_nx[cell_idx, 6] =  0.0; plane_ny[cell_idx, 6] =  0.0; plane_nz[cell_idx, 6] =  1.0; plane_d[cell_idx, 6] = -hi_z
+
+        plane_neighbor[cell_idx, 1] = nbr_xmin; plane_tag[cell_idx, 1] = tag_xmin
+        plane_neighbor[cell_idx, 2] = nbr_xmax; plane_tag[cell_idx, 2] = tag_xmax
+        plane_neighbor[cell_idx, 3] = nbr_ymin; plane_tag[cell_idx, 3] = tag_ymin
+        plane_neighbor[cell_idx, 4] = nbr_ymax; plane_tag[cell_idx, 4] = tag_ymax
+        plane_neighbor[cell_idx, 5] = nbr_zmin; plane_tag[cell_idx, 5] = tag_zmin
+        plane_neighbor[cell_idx, 6] = nbr_zmax; plane_tag[cell_idx, 6] = tag_zmax
+        n_planes[cell_idx] = Int32(6)
+
+        vert_x[cell_idx, 1] = lo_x; vert_y[cell_idx, 1] = lo_y; vert_z[cell_idx, 1] = lo_z; vert_p1[cell_idx, 1] = Int32(1); vert_p2[cell_idx, 1] = Int32(5); vert_p3[cell_idx, 1] = Int32(3)
+        vert_x[cell_idx, 2] = hi_x; vert_y[cell_idx, 2] = lo_y; vert_z[cell_idx, 2] = lo_z; vert_p1[cell_idx, 2] = Int32(2); vert_p2[cell_idx, 2] = Int32(3); vert_p3[cell_idx, 2] = Int32(5)
+        vert_x[cell_idx, 3] = hi_x; vert_y[cell_idx, 3] = hi_y; vert_z[cell_idx, 3] = lo_z; vert_p1[cell_idx, 3] = Int32(2); vert_p2[cell_idx, 3] = Int32(5); vert_p3[cell_idx, 3] = Int32(4)
+        vert_x[cell_idx, 4] = lo_x; vert_y[cell_idx, 4] = hi_y; vert_z[cell_idx, 4] = lo_z; vert_p1[cell_idx, 4] = Int32(1); vert_p2[cell_idx, 4] = Int32(4); vert_p3[cell_idx, 4] = Int32(5)
+        vert_x[cell_idx, 5] = lo_x; vert_y[cell_idx, 5] = lo_y; vert_z[cell_idx, 5] = hi_z; vert_p1[cell_idx, 5] = Int32(6); vert_p2[cell_idx, 5] = Int32(1); vert_p3[cell_idx, 5] = Int32(3)
+        vert_x[cell_idx, 6] = hi_x; vert_y[cell_idx, 6] = lo_y; vert_z[cell_idx, 6] = hi_z; vert_p1[cell_idx, 6] = Int32(6); vert_p2[cell_idx, 6] = Int32(3); vert_p3[cell_idx, 6] = Int32(2)
+        vert_x[cell_idx, 7] = hi_x; vert_y[cell_idx, 7] = hi_y; vert_z[cell_idx, 7] = hi_z; vert_p1[cell_idx, 7] = Int32(6); vert_p2[cell_idx, 7] = Int32(2); vert_p3[cell_idx, 7] = Int32(4)
+        vert_x[cell_idx, 8] = lo_x; vert_y[cell_idx, 8] = hi_y; vert_z[cell_idx, 8] = hi_z; vert_p1[cell_idx, 8] = Int32(6); vert_p2[cell_idx, 8] = Int32(4); vert_p3[cell_idx, 8] = Int32(1)
+
+        n_vertices[cell_idx] = Int32(8)
+        cell_scale[cell_idx] = max(hi_x - lo_x, max(hi_y - lo_y, hi_z - lo_z))
+        is_empty[cell_idx] = false
+    end
+    return nothing
+end
+
+@inline function cell_max_radius_sq(vert_x, vert_y, vert_z, n_vertices, is_empty, cell_idx::Int32)
+    @inbounds begin
+        if is_empty[cell_idx]
+            return 0.0
+        end
+        nv = n_vertices[cell_idx]
+        rmax_sq = 0.0
+        for v in Int32(1):nv
+            vx = vert_x[cell_idx, v]
+            vy = vert_y[cell_idx, v]
+            vz = vert_z[cell_idx, v]
+            r2 = vx * vx + vy * vy + vz * vz
+            if r2 > rmax_sq
+                rmax_sq = r2
+            end
+        end
+        return rmax_sq
+    end
+end
+
+@inline function count_ghosts_for_sdf(
+    sdf::AbstractFluidSDF,
+    full_sdf::AbstractFluidSDF,
+    x::Float64,
+    y::Float64,
+    z::Float64,
+    band::Float64,
+)
+    ok, _, _, _ = try_mirror_ghost(sdf, full_sdf, x, y, z, band)
+    return ok ? Int32(1) : Int32(0)
+end
+
+@inline count_ghosts_for_sdf(
+    sdf::CompositeSDF,
+    full_sdf::AbstractFluidSDF,
+    x::Float64,
+    y::Float64,
+    z::Float64,
+    band::Float64,
+) = _count_ghosts_tuple(sdf.components, full_sdf, x, y, z, band)
+
+@inline _count_ghosts_tuple(::Tuple{}, full_sdf, x, y, z, band) = Int32(0)
+@inline function _count_ghosts_tuple(t::Tuple, full_sdf, x, y, z, band)
+    return count_ghosts_for_sdf(first(t), full_sdf, x, y, z, band) +
+           _count_ghosts_tuple(Base.tail(t), full_sdf, x, y, z, band)
+end
+
+@inline function write_ghosts_for_sdf!(
+    all_x,
+    all_y,
+    all_z,
+    write_pos::Int32,
+    sdf::AbstractFluidSDF,
+    full_sdf::AbstractFluidSDF,
+    domain::DomainBounds,
+    x::Float64,
+    y::Float64,
+    z::Float64,
+    band::Float64,
+)
+    ok, mx, my, mz = try_mirror_ghost(sdf, full_sdf, x, y, z, band)
+    if ok
+        @inbounds begin
+            all_x[write_pos] = wrap_periodic_coord(mx, domain.xmin, domain.xmax, domain.periodic_x)
+            all_y[write_pos] = wrap_periodic_coord(my, domain.ymin, domain.ymax, domain.periodic_y)
+            all_z[write_pos] = wrap_periodic_coord(mz, domain.zmin, domain.zmax, domain.periodic_z)
+        end
+        return write_pos + Int32(1)
+    end
+    return write_pos
+end
+
+@inline write_ghosts_for_sdf!(
+    all_x,
+    all_y,
+    all_z,
+    write_pos::Int32,
+    sdf::CompositeSDF,
+    full_sdf::AbstractFluidSDF,
+    domain::DomainBounds,
+    x::Float64,
+    y::Float64,
+    z::Float64,
+    band::Float64,
+) = _write_ghosts_tuple!(all_x, all_y, all_z, write_pos, sdf.components, full_sdf, domain, x, y, z, band)
+
+@inline _write_ghosts_tuple!(all_x, all_y, all_z, write_pos::Int32, ::Tuple{}, full_sdf, domain, x, y, z, band) = write_pos
+@inline function _write_ghosts_tuple!(all_x, all_y, all_z, write_pos::Int32, t::Tuple, full_sdf, domain, x, y, z, band)
+    next_pos = write_ghosts_for_sdf!(all_x, all_y, all_z, write_pos, first(t), full_sdf, domain, x, y, z, band)
+    return _write_ghosts_tuple!(all_x, all_y, all_z, next_pos, Base.tail(t), full_sdf, domain, x, y, z, band)
+end
+
+@kernel function count_curved_ghosts_kernel!(
+    ghost_counts,
+    @Const(gen_x),
+    @Const(gen_y),
+    @Const(gen_z),
+    domain::DomainBounds,
+    sdf::AbstractFluidSDF,
+    band::Float64,
+)
+    idx = Int32(@index(Global))
+    @inbounds begin
+        x = gen_x[idx]
+        y = gen_y[idx]
+        z = gen_z[idx]
+        if point_inside_domain_and_sdf(domain, sdf, x, y, z)
+            ghost_counts[idx] = count_ghosts_for_sdf(sdf, sdf, x, y, z, band)
+        else
+            ghost_counts[idx] = Int32(0)
+        end
+    end
+end
+
+@kernel function scatter_fluid_and_ghosts_kernel!(
+    all_x,
+    all_y,
+    all_z,
+    @Const(gen_x),
+    @Const(gen_y),
+    @Const(gen_z),
+    @Const(ghost_counts),
+    @Const(ghost_ends),
+    n_fluid::Int32,
+    domain::DomainBounds,
+    sdf::AbstractFluidSDF,
+    band::Float64,
+)
+    idx = Int32(@index(Global))
+    @inbounds begin
+        x = gen_x[idx]
+        y = gen_y[idx]
+        z = gen_z[idx]
+        all_x[idx] = x
+        all_y[idx] = y
+        all_z[idx] = z
+        gc = ghost_counts[idx]
+        if gc > Int32(0)
+            start_pos = Int32(n_fluid) + Int32(ghost_ends[idx]) - gc + Int32(1)
+            write_ghosts_for_sdf!(all_x, all_y, all_z, start_pos, sdf, sdf, domain, x, y, z, band)
+        end
+    end
+end
+
+@inline function clip_extra_portals_cell!(
+    plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+    vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+    cell_idx::Int32,
+    xi::Float64, yi::Float64, zi::Float64,
+    ::Tuple{},
+    max_planes::Int32, max_vertices::Int32,
+)
+    return Int32(0)
+end
+
+@inline function clip_extra_portals_cell!(
+    plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+    vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+    cell_idx::Int32,
+    xi::Float64, yi::Float64, zi::Float64,
+    portals::Tuple,
+    max_planes::Int32, max_vertices::Int32,
+)
+    p = first(portals)
+    d_loc = p.nx * xi + p.ny * yi + p.nz * zi + p.d
+    code = clip_cell_halfspace!(
+        plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+        vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+        cell_idx, p.nx, p.ny, p.nz, d_loc, Int32(0), p.tag, max_planes, max_vertices,
+    )
+    if code != Int32(0)
+        return code
+    end
+    return clip_extra_portals_cell!(
+        plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+        vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+        cell_idx, xi, yi, zi, Base.tail(portals), max_planes, max_vertices,
+    )
+end
+
+@inline function clip_planar_sdf_cell!(
+    plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+    vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+    cell_idx::Int32,
+    xi::Float64, yi::Float64, zi::Float64,
+    s::PlaneSDF,
+    max_planes::Int32, max_vertices::Int32,
+)
+    d_loc = s.nx * xi + s.ny * yi + s.nz * zi + s.d
+    return clip_cell_halfspace!(
+        plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+        vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+        cell_idx, s.nx, s.ny, s.nz, d_loc, Int32(0), FACE_SOLID_WALL, max_planes, max_vertices,
+    )
+end
+
+@inline function clip_planar_sdf_cell!(
+    plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+    vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+    cell_idx::Int32,
+    xi::Float64, yi::Float64, zi::Float64,
+    ::AbstractFluidSDF,
+    max_planes::Int32, max_vertices::Int32,
+)
+    return Int32(0)
+end
+
+@inline function clip_planar_sdf_cell!(
+    plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+    vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+    cell_idx::Int32,
+    xi::Float64, yi::Float64, zi::Float64,
+    c::CompositeSDF,
+    max_planes::Int32, max_vertices::Int32,
+)
+    return _clip_planar_tuple_cell!(
+        plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+        vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+        cell_idx, xi, yi, zi, c.components, max_planes, max_vertices,
+    )
+end
+
+@inline function _clip_planar_tuple_cell!(
+    plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+    vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+    cell_idx::Int32,
+    xi::Float64, yi::Float64, zi::Float64,
+    ::Tuple{},
+    max_planes::Int32, max_vertices::Int32,
+)
+    return Int32(0)
+end
+
+@inline function _clip_planar_tuple_cell!(
+    plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+    vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+    cell_idx::Int32,
+    xi::Float64, yi::Float64, zi::Float64,
+    t::Tuple,
+    max_planes::Int32, max_vertices::Int32,
+)
+    code = clip_planar_sdf_cell!(
+        plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+        vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+        cell_idx, xi, yi, zi, first(t), max_planes, max_vertices,
+    )
+    if code != Int32(0)
+        return code
+    end
+    return _clip_planar_tuple_cell!(
+        plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+        vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+        cell_idx, xi, yi, zi, Base.tail(t), max_planes, max_vertices,
+    )
+end
+
+@inline function axis_interval_dist_sq(coord::Float64, box_lo::Float64, box_hi::Float64)
+    if coord < box_lo
+        d = box_lo - coord
+        return d * d
+    elseif coord > box_hi
+        d = coord - box_hi
+        return d * d
+    else
+        return 0.0
+    end
+end
+
+@inline function ring_axis_min_dist(
+    ring::Int32,
+    frac::Float64,
+    step::Float64,
+    da_min::Int32,
+    da_max::Int32,
+)
+    d_pos = ring <= da_max ? max(0.0, (Float64(ring) - frac) * step) : Inf
+    d_neg = (-ring) >= da_min ? max(0.0, (Float64(ring) - 1.0 + frac) * step) : Inf
+    return min(d_pos, d_neg)
+end
+
+@kernel function clip_voronoi_cells_kernel!(
+    plane_nx,
+    plane_ny,
+    plane_nz,
+    plane_d,
+    plane_neighbor,
+    plane_tag,
+    n_planes,
+    vert_x,
+    vert_y,
+    vert_z,
+    vert_p1,
+    vert_p2,
+    vert_p3,
+    n_vertices,
+    cell_scale,
+    is_empty,
+    status_codes,
+    @Const(all_x),
+    @Const(all_y),
+    @Const(all_z),
+    @Const(sorted_indices),
+    @Const(bucket_start),
+    @Const(bucket_end),
+    gxmin::Float64,
+    gymin::Float64,
+    gzmin::Float64,
+    gdx::Float64,
+    gdy::Float64,
+    gdz::Float64,
+    ginv_dx::Float64,
+    ginv_dy::Float64,
+    ginv_dz::Float64,
+    gnx::Int32,
+    gny::Int32,
+    gnz::Int32,
+    n_fluid::Int32,
+    domain::DomainBounds,
+    sdf::AbstractFluidSDF,
+    max_planes::Int32,
+    max_vertices::Int32,
+)
+    cell_idx = Int32(@index(Global))
+    @inbounds begin
+        xi = all_x[cell_idx]
+        yi = all_y[cell_idx]
+        zi = all_z[cell_idx]
+
+        if !point_inside_domain_and_sdf(domain, sdf, xi, yi, zi)
+            is_empty[cell_idx] = true
+            n_planes[cell_idx] = Int32(0)
+            n_vertices[cell_idx] = Int32(0)
+            cell_scale[cell_idx] = 1.0
+            status_codes[cell_idx] = Int32(0)
+            return
+        end
+
+        lx = domain.xmax - domain.xmin
+        ly = domain.ymax - domain.ymin
+        lz = domain.zmax - domain.zmin
+        domain_scale = max(lx, max(ly, lz))
+
+        lo_x = domain.periodic_x ? -0.5 * lx : (domain.xmin - xi)
+        hi_x = domain.periodic_x ?  0.5 * lx : (domain.xmax - xi)
+        lo_y = domain.periodic_y ? -0.5 * ly : (domain.ymin - yi)
+        hi_y = domain.periodic_y ?  0.5 * ly : (domain.ymax - yi)
+        lo_z = domain.periodic_z ? -0.5 * lz : (domain.zmin - zi)
+        hi_z = domain.periodic_z ?  0.5 * lz : (domain.zmax - zi)
+
+        nbr_x = domain.periodic_x ? cell_idx : Int32(0)
+        nbr_y = domain.periodic_y ? cell_idx : Int32(0)
+        nbr_z = domain.periodic_z ? cell_idx : Int32(0)
+
+        init_box_bounds_cell!(
+            plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+            vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+            cell_idx,
+            lo_x, hi_x, lo_y, hi_y, lo_z, hi_z,
+            domain.tag_xmin, domain.tag_xmax,
+            domain.tag_ymin, domain.tag_ymax,
+            domain.tag_zmin, domain.tag_zmax,
+            nbr_x, nbr_x, nbr_y, nbr_y, nbr_z, nbr_z,
+        )
+
+        code = clip_extra_portals_cell!(
+            plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+            vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+            cell_idx, xi, yi, zi, domain.extra_portals, max_planes, max_vertices,
+        )
+        if code == Int32(0)
+            code = clip_planar_sdf_cell!(
+                plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+                vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+                cell_idx, xi, yi, zi, sdf, max_planes, max_vertices,
+            )
+        end
+
+        if code != Int32(0) || is_empty[cell_idx]
+            status_codes[cell_idx] = code
+            return
+        end
+
+        rmax_sq = cell_max_radius_sq(vert_x, vert_y, vert_z, n_vertices, is_empty, cell_idx)
+
+        gx = grid_bucket_coord(xi, gxmin, ginv_dx, gnx, domain.periodic_x)
+        gy = grid_bucket_coord(yi, gymin, ginv_dy, gny, domain.periodic_y)
+        gz = grid_bucket_coord(zi, gzmin, ginv_dz, gnz, domain.periodic_z)
+
+        frac_x = clamp((xi - (gxmin + Float64(gx) * gdx)) * ginv_dx, 0.0, 1.0)
+        frac_y = clamp((yi - (gymin + Float64(gy) * gdy)) * ginv_dy, 0.0, 1.0)
+        frac_z = clamp((zi - (gzmin + Float64(gz) * gdz)) * ginv_dz, 0.0, 1.0)
+
+        da_min_x = domain.periodic_x ? -gnx : -gx
+        da_max_x = domain.periodic_x ?  gnx : (gnx - Int32(1) - gx)
+        da_min_y = domain.periodic_y ? -gny : -gy
+        da_max_y = domain.periodic_y ?  gny : (gny - Int32(1) - gy)
+        da_min_z = domain.periodic_z ? -gnz : -gz
+        da_max_z = domain.periodic_z ?  gnz : (gnz - Int32(1) - gz)
+
+        max_ring_x = max(-da_min_x, da_max_x)
+        max_ring_y = max(-da_min_y, da_max_y)
+        max_ring_z = max(-da_min_z, da_max_z)
+        max_ring = max(max_ring_x, max(max_ring_y, max_ring_z))
+
+        for ring in Int32(0):max_ring
+            if ring > Int32(0)
+                min_rx = ring_axis_min_dist(ring, frac_x, gdx, da_min_x, da_max_x)
+                min_ry = ring_axis_min_dist(ring, frac_y, gdy, da_min_y, da_max_y)
+                min_rz = ring_axis_min_dist(ring, frac_z, gdz, da_min_z, da_max_z)
+                ring_min_d = min(min_rx, min(min_ry, min_rz))
+                if isinf(ring_min_d) || (ring_min_d * ring_min_d > 4.0 * rmax_sq * (1.0 + 1.0e-12))
+                    break
+                end
+            end
+
+            dx_lo = max(-ring, da_min_x)
+            dx_hi = min(ring, da_max_x)
+            dy_lo = max(-ring, da_min_y)
+            dy_hi = min(ring, da_max_y)
+            dz_lo = max(-ring, da_min_z)
+            dz_hi = min(ring, da_max_z)
+
+            for dz in dz_lo:dz_hi
+                vz = gz + dz
+                wrap_z = domain.periodic_z ? fld(vz, gnz) : Int32(0)
+                wz = vz - wrap_z * gnz
+                shift_z = Float64(wrap_z) * lz
+                bz_lo = gzmin + Float64(vz) * gdz
+                bz_hi = bz_lo + gdz
+                dist_z_sq = axis_interval_dist_sq(zi, bz_lo, bz_hi)
+                if dist_z_sq > 4.0 * rmax_sq * (1.0 + 1.0e-12)
+                    continue
+                end
+                on_shell_z = (dz == ring) || (dz == -ring)
+
+                for dy in dy_lo:dy_hi
+                    vy = gy + dy
+                    wrap_y = domain.periodic_y ? fld(vy, gny) : Int32(0)
+                    wy = vy - wrap_y * gny
+                    shift_y = Float64(wrap_y) * ly
+                    by_lo = gymin + Float64(vy) * gdy
+                    by_hi = by_lo + gdy
+                    dist_yz_sq = dist_z_sq + axis_interval_dist_sq(yi, by_lo, by_hi)
+                    if dist_yz_sq > 4.0 * rmax_sq * (1.0 + 1.0e-12)
+                        continue
+                    end
+                    on_shell_yz = on_shell_z || (dy == ring) || (dy == -ring)
+
+                    for dx in dx_lo:dx_hi
+                        if ring > Int32(0) && !on_shell_yz && (dx != ring) && (dx != -ring)
+                            continue
+                        end
+                        vx = gx + dx
+                        wrap_x = domain.periodic_x ? fld(vx, gnx) : Int32(0)
+                        wx = vx - wrap_x * gnx
+                        shift_x = Float64(wrap_x) * lx
+                        bx_lo = gxmin + Float64(vx) * gdx
+                        bx_hi = bx_lo + gdx
+                        bdist_sq = dist_yz_sq + axis_interval_dist_sq(xi, bx_lo, bx_hi)
+                        if bdist_sq > 4.0 * rmax_sq * (1.0 + 1.0e-12)
+                            continue
+                        end
+
+                        b = flat_bucket_index(wx, wy, wz, gnx, gny)
+                        b_start = bucket_start[b]
+                        b_end = bucket_end[b]
+                        if b_start <= Int32(0)
+                            continue
+                        end
+
+                        is_zero_shift = (wrap_x == Int32(0)) && (wrap_y == Int32(0)) && (wrap_z == Int32(0))
+
+                        for s in b_start:b_end
+                            k = sorted_indices[s]
+                            if is_zero_shift && k == cell_idx
+                                continue
+                            end
+
+                            rx = (all_x[k] + shift_x) - xi
+                            ry = (all_y[k] + shift_y) - yi
+                            rz = (all_z[k] + shift_z) - zi
+                            dist_sq = rx * rx + ry * ry + rz * rz
+
+                            if dist_sq <= 1.0e-28 || dist_sq > 4.0 * rmax_sq * (1.0 + 1.0e-12)
+                                continue
+                            end
+
+                            dist = sqrt(dist_sq)
+                            inv_dist = 1.0 / dist
+                            cnx = rx * inv_dist
+                            cny = ry * inv_dist
+                            cnz = rz * inv_dist
+                            cd = -0.5 * dist
+
+                            if k > n_fluid
+                                nbr_id = Int32(0)
+                                ftag = FACE_SOLID_WALL
+                            elseif !is_zero_shift
+                                nbr_id = k
+                                ftag = FACE_PERIODIC
+                            else
+                                nbr_id = k
+                                ftag = FACE_INTERIOR
+                            end
+
+                            code = clip_cell_halfspace!(
+                                plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+                                vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+                                cell_idx, cnx, cny, cnz, cd, nbr_id, ftag, max_planes, max_vertices,
+                            )
+                            if code != Int32(0) || is_empty[cell_idx]
+                                status_codes[cell_idx] = code
+                                return
+                            end
+                            rmax_sq = cell_max_radius_sq(vert_x, vert_y, vert_z, n_vertices, is_empty, cell_idx)
+                        end
+                    end
+                end
+            end
+        end
+
+        if !is_empty[cell_idx]
+            cell_scale[cell_idx] = max(sqrt(rmax_sq), 1.0e-12 * domain_scale)
+        end
+        status_codes[cell_idx] = Int32(0)
+    end
+end
+
+"""
+    build_voronoi_cells!(ws, metrics, status_codes, gen_x, gen_y, gen_z, domain; sdf=EmptySDF(), mirror_band=0.0, target_per_cell=4.0)
+
+Construct the exact 3D clipped Voronoi tessellation for fluid generators
+`(gen_x, gen_y, gen_z)` inside `domain` and composite fluid `sdf` on-device,
+populating `ws` and computing exact cell/face metrics into `metrics`.
+
+Planar SDF components and non-periodic domain portals are clipped analytically
+as shared global half-spaces. Curved SDF components generate mirror-ghost
+generators across the local tangent plane so the combined Voronoi tessellation
+preserves exact interior face reciprocity (`A_ij == A_ji`, `n_ij == -n_ji`) and
+watertightness across curved boundaries.
+"""
+function build_voronoi_cells!(
+    ws::PolyhedronWorkspace{MaxP, MaxV},
+    metrics::PolyhedronMetrics,
+    status_codes::AbstractVector{Int32},
+    gen_x::AbstractVector{Float64},
+    gen_y::AbstractVector{Float64},
+    gen_z::AbstractVector{Float64},
+    domain::DomainBounds;
+    sdf::AbstractFluidSDF = EmptySDF(),
+    mirror_band::Float64 = 0.0,
+    target_per_cell::Float64 = 4.0,
+) where {MaxP, MaxV}
+    backend = KernelAbstractions.get_backend(ws.plane_nx)
+    n_fluid = Int(ws.n_cells)
+    length(gen_x) == n_fluid || error("gen_x length must match workspace n_cells.")
+    length(gen_y) == n_fluid || error("gen_y length must match workspace n_cells.")
+    length(gen_z) == n_fluid || error("gen_z length must match workspace n_cells.")
+
+    if n_fluid == 0
+        return nothing
+    end
+
+    if count_curved_components(sdf) > Int32(0)
+        h_est = cbrt(domain_volume(domain) / Float64(max(1, n_fluid)))
+        band = mirror_band > 0.0 ? mirror_band : 3.0 * h_est
+
+        ghost_counts = allocate_device(backend, Int32, n_fluid)
+        count_curved_ghosts_kernel!(backend)(
+            ghost_counts,
+            gen_x,
+            gen_y,
+            gen_z,
+            domain,
+            sdf,
+            band;
+            ndrange = n_fluid,
+        )
+        ghost_ends = cumsum(ghost_counts)
+        n_ghosts = Int(sum(ghost_counts))
+
+        if n_ghosts > 0
+            n_total = n_fluid + n_ghosts
+            all_x = allocate_device(backend, Float64, n_total)
+            all_y = allocate_device(backend, Float64, n_total)
+            all_z = allocate_device(backend, Float64, n_total)
+            scatter_fluid_and_ghosts_kernel!(backend)(
+                all_x,
+                all_y,
+                all_z,
+                gen_x,
+                gen_y,
+                gen_z,
+                ghost_counts,
+                ghost_ends,
+                Int32(n_fluid),
+                domain,
+                sdf,
+                band;
+                ndrange = n_fluid,
+            )
+        else
+            all_x = gen_x
+            all_y = gen_y
+            all_z = gen_z
+        end
+    else
+        all_x = gen_x
+        all_y = gen_y
+        all_z = gen_z
+    end
+
+    grid = build_spatial_grid(backend, all_x, all_y, all_z, domain; target_per_cell = target_per_cell)
+
+    clip_voronoi_cells_kernel!(backend)(
+        ws.plane_nx,
+        ws.plane_ny,
+        ws.plane_nz,
+        ws.plane_d,
+        ws.plane_neighbor,
+        ws.plane_tag,
+        ws.n_planes,
+        ws.vert_x,
+        ws.vert_y,
+        ws.vert_z,
+        ws.vert_p1,
+        ws.vert_p2,
+        ws.vert_p3,
+        ws.n_vertices,
+        ws.cell_scale,
+        ws.is_empty,
+        status_codes,
+        all_x,
+        all_y,
+        all_z,
+        grid.sorted_indices,
+        grid.bucket_start,
+        grid.bucket_end,
+        grid.xmin,
+        grid.ymin,
+        grid.zmin,
+        grid.dx,
+        grid.dy,
+        grid.dz,
+        grid.inv_dx,
+        grid.inv_dy,
+        grid.inv_dz,
+        grid.nx,
+        grid.ny,
+        grid.nz,
+        Int32(n_fluid),
+        domain,
+        sdf,
+        Int32(MaxP),
+        Int32(MaxV);
+        ndrange = n_fluid,
+    )
+
+    compute_polyhedron_metrics!(metrics, ws, gen_x, gen_y, gen_z)
+    return grid
+end
