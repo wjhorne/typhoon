@@ -1,0 +1,83 @@
+[simulation]
+name = "capsule_6dof_unbounded"
+max_steps = 25
+dt_fixed = 0.005
+max_planes = 64
+max_vertices = 256
+
+[parallel]
+backend = "auto"
+use_mpi = false
+
+[fluid]
+gamma = 1.4
+R_gas = 1.0
+mu = 2.0e-4
+Pr = 0.72
+
+[ambient]
+rho = 1.0
+p = 1.0
+mach = 2.0
+alpha_deg = 0.0
+open_bc = "uniform"
+
+[domain]
+type = "unbounded"
+
+[[bodies]]
+name = "reentry_capsule"
+type = "capsule"
+center = [0.0, 0.0, 0.0]
+half_length = 0.13
+radius = 0.08
+pitch_deg = 25.0
+motion = "6dof"
+mass = 1.2
+inertia_body = [0.007, 0.009, 0.009]
+velocity = [0.0, 0.0, 0.0]
+omega_body = [0.0, 0.0, -0.5]
+lock_translation = [false, false, true]
+lock_rotation = [true, true, false]
+wall_bc = "wmles"
+
+[active_set]
+enabled = true
+h0 = 0.045
+growth_rate = 0.25
+h_max = 0.24
+collar_layers = 4
+guard_hops = 2
+prune_deadband_hops = 3
+eps_grow = 5.0e-3
+eps_prune = 1.0e-3
+prune_hyst_steps = 4
+far_coarsen_factor = 4.0
+max_wake_distance = 1.05
+lloyd_sweeps = 2
+adapt_every = 2
+mesh_motion = "body_blended"
+body_blend_radius = 0.30
+
+[solver]
+scheme = "imex"
+limiter = "barth_jespersen"
+ma_limit = 0.3
+pcg_rtol = 1.0e-8
+pcg_atol = 1.0e-12
+pcg_max_iters = 200
+cfl_conv = 0.4
+cfl_exp = 0.4
+
+[turbulence]
+model = "wale"
+Cw = 0.325
+Pr_t = 0.85
+wmles_T_filter = 0.02
+
+[output]
+directory = "outputs/capsule_6dof"
+vtkhdf_every = 0
+write_final_vtkhdf = true
+log_every = 5
+include_mu_t = true

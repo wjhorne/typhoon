@@ -1,4 +1,14 @@
 """
+    smoothstep01(z::Float64) -> Float64
+
+Evaluate the cubic Hermite smoothstep `3t^2 - 2t^3` with `t = clamp(z, 0, 1)`.
+"""
+@inline function smoothstep01(z::Float64)
+    t = clamp(z, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+end
+
+"""
     IdealGasEOS
 
 Calorically perfect ideal gas thermodynamic and transport properties.
@@ -356,8 +366,11 @@ end
     @Const(face_nz),
     @Const(face_wn),
     @Const(face_dist),
-    mu_eff::Float64,
+    @Const(mu_t),
+    mu_eff_lam::Float64,
+    turbulent_cfl_factor::Float64,
     has_face_wn::Bool,
+    has_mu_t::Bool,
 )
     c = Int32(@index(Global))
     @inbounds begin
@@ -369,6 +382,7 @@ end
         wc = w[c]
         cc = c_sound[c]
         vol = max(volume[c], 1.0e-30)
+        mu_eff = mu_eff_lam + (has_mu_t ? (mu_t[c] * turbulent_cfl_factor) : 0.0)
 
         conv_sum = 0.0
         visc_sum = 0.0
@@ -401,12 +415,13 @@ end
 end
 
 """
-    compute_explicit_dt(prim, eos, graph, volume, face_dist; face_wn=nothing, cfl=0.4) -> Float64
+    compute_explicit_dt(prim, eos, graph, volume, face_dist; face_wn=nothing, mu_t=nothing, Pr_t=0.85, cfl=0.4) -> Float64
 
 Compute the global explicit acoustic-convective-viscous CFL time step from cell
-primitives and the 3D polyhedral face graph on-device. Self-periodic 1-layer
-extrusion faces (`owner == neighbor`) are skipped so thin extruded 3D slabs are
-not artificially throttled along the invariant axis.
+primitives, optional subfilter eddy viscosity `mu_t`, and the 3D polyhedral
+face graph on-device. Self-periodic 1-layer extrusion faces (`owner == neighbor`)
+are skipped so thin extruded 3D slabs are not artificially throttled along the
+invariant axis.
 """
 function compute_explicit_dt(
     prim::PrimitiveState,
@@ -415,15 +430,20 @@ function compute_explicit_dt(
     volume::AbstractVector{Float64},
     face_dist::AbstractVector{Float64};
     face_wn::Union{Nothing, AbstractVector{Float64}} = nothing,
+    mu_t::Union{Nothing, AbstractVector{Float64}} = nothing,
+    Pr_t::Float64 = 0.85,
     cfl::Float64 = 0.4,
 )
     n_cells = Int(graph.n_cells)
     n_cells == 0 && return Inf
     backend = KernelAbstractions.get_backend(prim.rho)
     inv_dt = zeros_device(backend, Float64, n_cells)
-    mu_eff = eos.mu > 0.0 ? eos.mu * max(4.0 / 3.0, eos.gamma / eos.Pr) : 0.0
+    mu_eff_lam = eos.mu > 0.0 ? eos.mu * max(4.0 / 3.0, eos.gamma / eos.Pr) : 0.0
+    turb_factor = max(4.0 / 3.0, eos.gamma / Pr_t)
     wn_arr = face_wn === nothing ? face_dist : face_wn
     has_wn = face_wn !== nothing
+    mut_arr = mu_t === nothing ? volume : mu_t
+    has_mut = mu_t !== nothing
 
     compute_cell_inverse_dt_kernel!(backend)(
         inv_dt,
@@ -445,8 +465,11 @@ function compute_explicit_dt(
         graph.face_nz,
         wn_arr,
         face_dist,
-        mu_eff,
-        has_wn;
+        mut_arr,
+        mu_eff_lam,
+        turb_factor,
+        has_wn,
+        has_mut;
         ndrange = n_cells,
     )
     synchronize_backend(backend)

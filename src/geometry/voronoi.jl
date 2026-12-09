@@ -896,12 +896,13 @@ function build_voronoi_cells!(
     init_radius::Float64 = 0.0,
 ) where {MaxP, MaxV}
     backend = KernelAbstractions.get_backend(ws.plane_nx)
-    n_fluid = Int(ws.n_cells)
-    length(gen_x) == n_fluid || error("gen_x length must match workspace n_cells.")
-    length(gen_y) == n_fluid || error("gen_y length must match workspace n_cells.")
-    length(gen_z) == n_fluid || error("gen_z length must match workspace n_cells.")
+    n_build = Int(ws.n_cells)
+    n_fluid = length(gen_x)
+    n_build <= n_fluid || error("workspace n_cells ($n_build) cannot exceed length(gen_x) ($n_fluid).")
+    length(gen_y) == n_fluid || error("gen_y length must match gen_x length.")
+    length(gen_z) == n_fluid || error("gen_z length must match gen_x length.")
 
-    if n_fluid == 0
+    if n_build == 0 || n_fluid == 0
         return nothing
     end
 
@@ -1041,7 +1042,7 @@ function build_voronoi_cells!(
         sdf,
         Int32(MaxP),
         Int32(MaxV);
-        ndrange = n_fluid,
+        ndrange = n_build,
     )
 
     compute_polyhedron_metrics!(metrics, ws, gen_x, gen_y, gen_z)

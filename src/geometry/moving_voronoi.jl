@@ -121,6 +121,36 @@ function interpolate_sdf(s0::CylinderObstacleSDF, s1::CylinderObstacleSDF, theta
     )
 end
 
+function interpolate_sdf(s0::CapsuleObstacleSDF, s1::CapsuleObstacleSDF, theta::Float64)
+    w0 = 1.0 - theta
+    w1 = theta
+    return CapsuleObstacleSDF(
+        w0 * s0.half_length + w1 * s1.half_length,
+        w0 * s0.radius + w1 * s1.radius,
+    )
+end
+
+function interpolate_sdf(s0::StadiumObstacleSDF, s1::StadiumObstacleSDF, theta::Float64)
+    w0 = 1.0 - theta
+    w1 = theta
+    return StadiumObstacleSDF(
+        w0 * s0.half_length + w1 * s1.half_length,
+        w0 * s0.radius + w1 * s1.radius,
+    )
+end
+
+function interpolate_sdf(s0::RigidBodySDF, s1::RigidBodySDF, theta::Float64)
+    w0 = 1.0 - theta
+    w1 = theta
+    return RigidBodySDF(
+        interpolate_sdf(s0.inner, s1.inner, theta),
+        w0 * s0.cx + w1 * s1.cx,
+        w0 * s0.cy + w1 * s1.cy,
+        w0 * s0.cz + w1 * s1.cz,
+        quat_slerp(s0.quat, s1.quat, theta),
+    )
+end
+
 function interpolate_sdf(c0::CompositeSDF, c1::CompositeSDF, theta::Float64)
     length(c0.components) == length(c1.components) ||
         error("CompositeSDF interpolation requires matching component counts.")

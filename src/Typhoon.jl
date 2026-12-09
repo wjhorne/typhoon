@@ -12,7 +12,9 @@ using CUDA
 using HDF5
 using KernelAbstractions
 using LinearAlgebra
+using MPI
 using StaticArrays
+using TOML
 
 export CPU, CUDABackend
 export default_backend, allocate_device, zeros_device, to_device, to_host, synchronize_backend
@@ -20,7 +22,10 @@ export FACE_INTERIOR, FACE_SOLID_WALL, FACE_PERIODIC, FACE_OPEN
 export DEFAULT_MAX_PLANES, DEFAULT_MAX_VERTICES
 export PolyhedronWorkspace, PolyhedronMetrics
 export init_bounding_boxes!, clip_batch_planes!, compute_polyhedron_metrics!
-export AbstractFluidSDF, EmptySDF, PlaneSDF, SphereObstacleSDF, CylinderDuctSDF, CylinderObstacleSDF, CompositeSDF
+export Quaternion64, quat_normalize, quat_from_axis_angle, quat_conj, quat_mul
+export quat_rotate_vec, quat_inv_rotate_vec, quat_slerp, quat_exp_step
+export AbstractFluidSDF, EmptySDF, PlaneSDF, SphereObstacleSDF, CylinderDuctSDF, CylinderObstacleSDF
+export CapsuleObstacleSDF, StadiumObstacleSDF, RigidBodySDF, CompositeSDF
 export plane_sdf_from_point_normal, eval_sdf, count_curved_components
 export PortalPlane, portal_plane_from_point_normal, AbstractDomain, DomainBounds, UnboundedDomain
 export periodic_box_domain, closed_box_domain, extruded_slab_domain, duct_domain
@@ -31,7 +36,7 @@ export morton_encode_3d, compute_morton_keys!, compute_morton_keys_bounds!, comp
 export build_voronoi_cells!
 export FaceGraph, extract_face_graph, check_face_reciprocity, compute_csr_closure_residuals
 export compute_lloyd_velocity!, lloyd_relax_step!
-export PCGResult, PCGWorkspace, solve_pcg!
+export PCGResult, PCGWorkspace, solve_pcg!, solve_distributed_pcg!
 export FaceTopologyStats, MovingVoronoiStep, interpolate_sdf
 export advance_generators!, classify_face_topology
 export reconcile_moving_voronoi_step, build_moving_voronoi_step
@@ -43,6 +48,11 @@ export EulerState, PrimitiveState, copy_state!, initialize_uniform_state!
 export set_primitive_state!, conserved_to_primitive!, compute_conserved_totals, compute_explicit_dt
 export AbstractOpenBC, UniformOpenBC, ZeroGradientOpenBC
 export AbstractWallBC, SlipAdiabaticWallBC, NoSlipAdiabaticWallBC, NoSlipIsothermalWallBC, CharacteristicWallBC
+export AbstractTurbulenceModel, NoTurbulenceModel, WALESGSModel
+export wale_eddy_viscosity, compute_wale_eddy_viscosity!
+export AlgebraicWMLESWallBC, WMLESFilterState, initialize_wmles_filter!, update_wmles_filter!
+export spalding_yplus, solve_spalding_utau, van_driest_velocity, eval_wmles_wall_flux
+export apply_volumetric_body_force!
 export hllc_lm_flux, moving_wall_hllc_lm_flux
 export AbstractSlopeLimiter, FirstOrderLimiter, UnlimitedLimiter, BarthJespersenLimiter, VenkatakrishnanLimiter
 export PrimitiveGradients, PrimitiveLimiters, compute_wlsq_gradients!, compute_slope_limiters!
@@ -51,12 +61,21 @@ export advance_explicit_fv_step!, advance_explicit_fv_ssprk2!
 export build_static_voronoi_step, with_dt
 export smoothstep01, IMEXConfig, IMEXStepResult, IMEXWorkspace
 export compute_imex_sensors!, compute_imex_dt, apply_helmholtz_operator!, advance_imex_step!, advance_imex_rk2!
+export RigidBody6DOF, rigid_body_omega_world, rigid_body_angular_momentum_world, rigid_body_kinetic_energy
+export rigid_body_sdf, RigidBodyWallBC, advance_rigid_body_6dof, integrate_wall_forces_and_torques
 export ActiveSetConfig, ActiveSetReference, ActiveSetState, ActiveSetAdaptStats
 export active_collar_radius, morton_poisson_disk_filter, update_virtual_ambient_sites!
 export bootstrap_active_collar, bootstrap_active_region
 export build_active_static_step, build_active_moving_step, commit_active_motion!
 export compute_perturbation_sensor!, cull_sliver_cells!, adapt_active_set!
-export VTK_CELL_TYPE_POLYHEDRON, write_vtkhdf_polyhedra
+export DistributedHaloMap, DistributedVoronoiMesh
+export exchange_halo!, exchange_state_halo!, exchange_primitive_halo!, exchange_gradient_halo!, exchange_limiter_halo!
+export partition_generators_morton, build_distributed_voronoi
+export compute_distributed_conserved_totals
+export advance_distributed_explicit_fv_step!, advance_distributed_imex_step!, build_distributed_moving_voronoi_step
+export VTK_CELL_TYPE_POLYHEDRON, write_vtkhdf_polyhedra, write_vtkhdf_polyhedra_parallel
+export PerturbationSpec, MeshInitSpec, BodySpec, ActiveSetRunSpec, SolverSpec, OutputSpec
+export SimulationCase, SimulationResult, parse_case_toml, load_case_toml, run_simulation!
 
 include("backend.jl")
 include("solvers/pcg.jl")
@@ -72,10 +91,14 @@ include("physics/eos.jl")
 include("physics/boundary.jl")
 include("physics/riemann.jl")
 include("physics/reconstruction.jl")
+include("physics/turbulence.jl")
 include("physics/fluxes.jl")
 include("physics/explicit_fv.jl")
 include("physics/imex.jl")
+include("physics/rigid_body.jl")
 include("geometry/active_set.jl")
+include("distributed/mpi_domain.jl")
 include("io/vtkhdf.jl")
+include("io/case_deck.jl")
 
 end

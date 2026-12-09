@@ -211,3 +211,184 @@ function solve_pcg!(
     rel = ref_norm > 0.0 ? (r_norm / ref_norm) : 0.0
     return PCGResult(r_norm <= tol, iters_done, r_norm0, r_norm, rel)
 end
+
+@inline function distributed_dot(
+    a::AbstractVector{Float64},
+    b::AbstractVector{Float64},
+    n_owned::Int,
+    comm,
+)
+    loc = n_owned > 0 ? Float64(dot(view(a, 1:n_owned), view(b, 1:n_owned))) : 0.0
+    return comm === nothing ? loc : Float64(MPI.Allreduce(loc, MPI.SUM, comm))
+end
+
+@inline function distributed_project_active_zero_mean!(
+    backend,
+    v::AbstractVector{Float64},
+    diag::AbstractVector{Float64},
+    n_owned::Int,
+    n_active_global::Int,
+    comm,
+)
+    if n_active_global <= 0
+        return nothing
+    end
+    loc_sum = n_owned > 0 ? Float64(sum(view(v, 1:n_owned))) : 0.0
+    glob_sum = comm === nothing ? loc_sum : Float64(MPI.Allreduce(loc_sum, MPI.SUM, comm))
+    mean_val = glob_sum / Float64(n_active_global)
+    if n_owned > 0
+        pcg_subtract_active_mean_kernel!(backend)(v, diag, mean_val; ndrange = n_owned)
+    end
+    return nothing
+end
+
+"""
+    solve_distributed_pcg!(x, apply_A!, exchange_p!, b, diag, ws, n_owned, comm; rtol=1.0e-14, atol=1.0e-15, max_iters=1000, zero_mean=false, warm_start=false) -> PCGResult
+
+Distributed Julia-side `MPI.jl` Preconditioned Conjugate Gradient solver
+matching `solve_pcg!` to machine precision across arbitrary MPI rank counts.
+
+Owned entries reside in `1:n_owned` while halo slots occupy `(n_owned+1):length(x)`.
+Before every matrix-vector product `apply_A!(ws.ap, v)`, `exchange_p!(v)`
+synchronizes halo entries across ranks, and all inner products and zero-mean
+projections reduce globally via `MPI.Allreduce`.
+"""
+function solve_distributed_pcg!(
+    x::AbstractVector{Float64},
+    apply_A!::FA,
+    exchange_p!::FE,
+    b::AbstractVector{Float64},
+    diag::AbstractVector{Float64},
+    ws::PCGWorkspace,
+    n_owned::Integer,
+    comm;
+    rtol::Float64 = 1.0e-14,
+    atol::Float64 = 1.0e-15,
+    max_iters::Integer = 1000,
+    zero_mean::Bool = false,
+    warm_start::Bool = false,
+) where {FA, FE}
+    no = Int(n_owned)
+    global_n = comm === nothing ? no : Int(MPI.Allreduce(no, MPI.SUM, comm))
+    if global_n == 0
+        return PCGResult(true, Int32(0), 0.0, 0.0, 0.0)
+    end
+    backend = KernelAbstractions.get_backend(x)
+
+    n_active_global = global_n
+    if zero_mean
+        loc_active = 0
+        if no > 0
+            active_flags = allocate_device(backend, Int32, no)
+            pcg_count_active_kernel!(backend)(active_flags, diag; ndrange = no)
+            loc_active = Int(sum(active_flags))
+        end
+        n_active_global = comm === nothing ? loc_active : Int(MPI.Allreduce(loc_active, MPI.SUM, comm))
+    end
+
+    if no > 0
+        copyto!(view(ws.r, 1:no), view(b, 1:no))
+    end
+    if zero_mean
+        distributed_project_active_zero_mean!(backend, ws.r, diag, no, n_active_global, comm)
+    end
+    b_norm = sqrt(max(0.0, distributed_dot(ws.r, ws.r, no, comm)))
+
+    if warm_start
+        if zero_mean
+            distributed_project_active_zero_mean!(backend, x, diag, no, n_active_global, comm)
+        end
+        exchange_p!(x)
+        apply_A!(ws.ap, x)
+        if no > 0
+            pcg_axpy_kernel!(backend)(ws.r, ws.ap, -1.0; ndrange = no)
+        end
+        if zero_mean
+            distributed_project_active_zero_mean!(backend, ws.r, diag, no, n_active_global, comm)
+        end
+    else
+        fill!(x, 0.0)
+    end
+
+    r_norm0 = sqrt(max(0.0, distributed_dot(ws.r, ws.r, no, comm)))
+    ref_norm = max(b_norm, r_norm0)
+    tol = max(atol, rtol * ref_norm)
+    if r_norm0 <= tol
+        exchange_p!(x)
+        rel = ref_norm > 0.0 ? (r_norm0 / ref_norm) : 0.0
+        return PCGResult(true, Int32(0), r_norm0, r_norm0, rel)
+    end
+
+    if no > 0
+        pcg_jacobi_precond_kernel!(backend)(ws.z, ws.r, diag; ndrange = no)
+    end
+    if zero_mean
+        distributed_project_active_zero_mean!(backend, ws.z, diag, no, n_active_global, comm)
+    end
+    if no > 0
+        copyto!(view(ws.p, 1:no), view(ws.z, 1:no))
+    end
+
+    rz = distributed_dot(ws.r, ws.z, no, comm)
+    if rz <= 0.0
+        exchange_p!(x)
+        return PCGResult(r_norm0 <= tol, Int32(0), r_norm0, r_norm0, 1.0)
+    end
+
+    r_norm = r_norm0
+    iters_done = Int32(0)
+
+    for iter in Int32(1):Int32(max_iters)
+        iters_done = iter
+        exchange_p!(ws.p)
+        apply_A!(ws.ap, ws.p)
+        pAp = distributed_dot(ws.p, ws.ap, no, comm)
+        if pAp <= 1.0e-300
+            break
+        end
+
+        alpha = rz / pAp
+        if no > 0
+            pcg_axpy_kernel!(backend)(x, ws.p, alpha; ndrange = no)
+            pcg_axpy_kernel!(backend)(ws.r, ws.ap, -alpha; ndrange = no)
+        end
+
+        if zero_mean && (iter % Int32(32) == Int32(0))
+            distributed_project_active_zero_mean!(backend, ws.r, diag, no, n_active_global, comm)
+        end
+
+        r_norm = sqrt(max(0.0, distributed_dot(ws.r, ws.r, no, comm)))
+        if r_norm <= tol
+            if zero_mean
+                distributed_project_active_zero_mean!(backend, x, diag, no, n_active_global, comm)
+            end
+            exchange_p!(x)
+            rel = ref_norm > 0.0 ? (r_norm / ref_norm) : 0.0
+            return PCGResult(true, iters_done, r_norm0, r_norm, rel)
+        end
+
+        if no > 0
+            pcg_jacobi_precond_kernel!(backend)(ws.z, ws.r, diag; ndrange = no)
+        end
+        if zero_mean
+            distributed_project_active_zero_mean!(backend, ws.z, diag, no, n_active_global, comm)
+        end
+
+        rz_new = distributed_dot(ws.r, ws.z, no, comm)
+        if rz_new <= 0.0
+            break
+        end
+        beta = rz_new / rz
+        if no > 0
+            pcg_xpay_kernel!(backend)(ws.p, ws.z, beta; ndrange = no)
+        end
+        rz = rz_new
+    end
+
+    if zero_mean
+        distributed_project_active_zero_mean!(backend, x, diag, no, n_active_global, comm)
+    end
+    exchange_p!(x)
+    rel = ref_norm > 0.0 ? (r_norm / ref_norm) : 0.0
+    return PCGResult(r_norm <= tol, iters_done, r_norm0, r_norm, rel)
+end

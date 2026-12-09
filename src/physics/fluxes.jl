@@ -70,10 +70,18 @@ end
     @Const(face_cz),
     @Const(face_wn),
     @Const(face_dist),
+    @Const(mu_t),
+    @Const(filt_rho),
+    @Const(filt_u),
+    @Const(filt_v),
+    @Const(filt_w),
+    @Const(filt_T),
     eos::IdealGasEOS,
     ma_limit::Float64,
     open_bc::AbstractOpenBC,
     wall_bc::AbstractWallBC,
+    has_turbulence::Bool,
+    Pr_t::Float64,
     t::Float64,
 )
     f = Int32(@index(Global))
@@ -148,7 +156,8 @@ end
                 eos.gamma, ma_limit,
             )
 
-            if eos.mu > 0.0
+            mu_f = eos.mu + (has_turbulence ? (0.5 * (mu_t[o] + mu_t[nb])) : 0.0)
+            if mu_f > 0.0
                 dist_on = sqrt(dx_on * dx_on + dy_on * dy_on + dz_on * dz_on)
                 if dist_on > 1.0e-15
                     inv_d = 1.0 / dist_on
@@ -190,6 +199,7 @@ end
                     uf = 0.5 * (u[o] + u[nb])
                     vf = 0.5 * (v[o] + v[nb])
                     wf = 0.5 * (w[o] + w[nb])
+                    kappa_f = eos_kappa(eos) + (has_turbulence ? (0.5 * (mu_t[o] + mu_t[nb]) * eos_cp(eos) / Pr_t) : 0.0)
 
                     vfu, vfv, vfw, vfe = newtonian_viscous_flux(
                         dux_f, duy_f, duz_f,
@@ -198,7 +208,7 @@ end
                         dTx_f, dTy_f, dTz_f,
                         uf, vf, wf,
                         nx, ny, nz,
-                        eos.mu, eos_kappa(eos),
+                        mu_f, kappa_f,
                     )
                     fu += vfu
                     fv += vfv
@@ -221,10 +231,25 @@ end
                     nx, ny, nz, wn,
                     eos.gamma, ma_limit,
                 )
-                if eos.mu > 0.0 && is_noslip_wall(wall_bc)
+                if eos.mu > 0.0 && is_wmles_wall(wall_bc)
+                    dw_n = max(rxL * nx + ryL * ny + rzL * nz, 1.0e-12 * max(df, 1.0e-12))
+                    uw, vw, ww = eval_wall_velocity(wall_bc, cx, cy, cz, nx, ny, nz, wn)
+                    vfu, vfv, vfw, vfe, _, _ = eval_wmles_wall_flux(
+                        filt_rho[o], filt_u[o], filt_v[o], filt_w[o], p[o], filt_T[o],
+                        uw, vw, ww,
+                        nx, ny, nz,
+                        dw_n,
+                        eos,
+                        wmles_model_bc(wall_bc),
+                    )
+                    fu += vfu
+                    fv += vfv
+                    fw += vfw
+                    fe += vfe
+                elseif eos.mu > 0.0 && is_noslip_wall(wall_bc)
                     dw_n = max(rxL * nx + ryL * ny + rzL * nz, 1.0e-12 * max(df, 1.0e-12))
                     inv_dw = 1.0 / dw_n
-                    uw, vw, ww = eval_wall_tangential_velocity(wall_bc, nx, ny, nz, wn)
+                    uw, vw, ww = eval_wall_velocity(wall_bc, cx, cy, cz, nx, ny, nz, wn)
                     du_dn = (uw - u[o]) * inv_dw
                     dv_dn = (vw - v[o]) * inv_dw
                     dw_dn = (ww - w[o]) * inv_dw

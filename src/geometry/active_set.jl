@@ -1148,6 +1148,138 @@ function _seed_sdf_component_shells!(
     ys::Vector{Float64},
     zs::Vector{Float64},
     hs::Vector{Float64},
+    sdf::CapsuleObstacleSDF,
+    domain::AbstractDomain,
+    config::ActiveSetConfig,
+    axial_bounds::Union{Nothing, Tuple{Float64, Float64}},
+)
+    h = config.h0
+    r_off = 0.5 * h
+    for layer in 1:Int(config.collar_layers)
+        r_cur = sdf.radius + r_off
+        if sdf.half_length > 0.0
+            _append_cylinder_shell!(
+                xs, ys, zs, hs,
+                0.0, 0.0, 0.0,
+                1.0, 0.0, 0.0,
+                r_cur, h,
+                -sdf.half_length, sdf.half_length,
+                layer,
+            )
+        end
+        tmp_x = Float64[]; tmp_y = Float64[]; tmp_z = Float64[]; tmp_h = Float64[]
+        _append_fibonacci_sphere_shell!(tmp_x, tmp_y, tmp_z, tmp_h, 0.0, 0.0, 0.0, r_cur, h)
+        for i in eachindex(tmp_x)
+            if tmp_x[i] >= 0.0
+                push!(xs, tmp_x[i] + sdf.half_length)
+                push!(ys, tmp_y[i])
+                push!(zs, tmp_z[i])
+                push!(hs, tmp_h[i])
+            else
+                push!(xs, tmp_x[i] - sdf.half_length)
+                push!(ys, tmp_y[i])
+                push!(zs, tmp_z[i])
+                push!(hs, tmp_h[i])
+            end
+        end
+        h_next = min(h * (1.0 + config.growth_rate), config.h_max)
+        r_off += 0.5 * (h + h_next)
+        h = h_next
+    end
+    return nothing
+end
+
+function _seed_sdf_component_shells!(
+    xs::Vector{Float64},
+    ys::Vector{Float64},
+    zs::Vector{Float64},
+    hs::Vector{Float64},
+    sdf::StadiumObstacleSDF,
+    domain::AbstractDomain,
+    config::ActiveSetConfig,
+    axial_bounds::Union{Nothing, Tuple{Float64, Float64}},
+)
+    z_lo, z_hi = if axial_bounds !== nothing
+        axial_bounds
+    elseif !is_unbounded_z(domain)
+        (domain.zmin, domain.zmax)
+    else
+        (-2.0 * sdf.radius, 2.0 * sdf.radius)
+    end
+    span_z = max(z_hi - z_lo, 0.0)
+    h = config.h0
+    r_off = 0.5 * h
+    for layer in 1:Int(config.collar_layers)
+        r_cur = sdf.radius + r_off
+        nz = span_z <= 1.5 * h ? 1 : max(1, round(Int, span_z / h))
+        dz = span_z / Float64(nz)
+        perim = 4.0 * sdf.half_length + 2.0 * π * r_cur
+        n_per = max(12, round(Int, perim / h))
+        ds = perim / Float64(n_per)
+        s_shift = isodd(layer) ? 0.0 : 0.5 * ds
+
+        l_flat = 2.0 * sdf.half_length
+        l_arc = π * r_cur
+
+        for iz in 0:(nz - 1)
+            z_val = z_lo + (Float64(iz) + 0.5) * dz
+            for ip in 0:(n_per - 1)
+                s = mod(Float64(ip) * ds + s_shift, perim)
+                if s < l_flat
+                    px = -sdf.half_length + s
+                    py = r_cur
+                elseif s < l_flat + l_arc
+                    ang = 0.5 * π - (s - l_flat) / r_cur
+                    px = sdf.half_length + r_cur * cos(ang)
+                    py = r_cur * sin(ang)
+                elseif s < 2.0 * l_flat + l_arc
+                    px = sdf.half_length - (s - l_flat - l_arc)
+                    py = -r_cur
+                else
+                    ang = -0.5 * π - (s - 2.0 * l_flat - l_arc) / r_cur
+                    px = -sdf.half_length + r_cur * cos(ang)
+                    py = r_cur * sin(ang)
+                end
+                push!(xs, px)
+                push!(ys, py)
+                push!(zs, z_val)
+                push!(hs, h)
+            end
+        end
+        h_next = min(h * (1.0 + config.growth_rate), config.h_max)
+        r_off += 0.5 * (h + h_next)
+        h = h_next
+    end
+    return nothing
+end
+
+function _seed_sdf_component_shells!(
+    xs::Vector{Float64},
+    ys::Vector{Float64},
+    zs::Vector{Float64},
+    hs::Vector{Float64},
+    rb::RigidBodySDF,
+    domain::AbstractDomain,
+    config::ActiveSetConfig,
+    axial_bounds::Union{Nothing, Tuple{Float64, Float64}},
+)
+    lx = Float64[]; ly = Float64[]; lz = Float64[]; lh = Float64[]
+    _seed_sdf_component_shells!(lx, ly, lz, lh, rb.inner, domain, config, axial_bounds)
+    for i in eachindex(lx)
+        wx, wy, wz = quat_rotate_vec(rb.quat, lx[i], ly[i], lz[i])
+        push!(xs, rb.cx + wx)
+        push!(ys, rb.cy + wy)
+        push!(zs, rb.cz + wz)
+        push!(hs, lh[i])
+    end
+    return nothing
+end
+
+function _seed_sdf_component_shells!(
+    xs::Vector{Float64},
+    ys::Vector{Float64},
+    zs::Vector{Float64},
+    hs::Vector{Float64},
     sdf::SphereObstacleSDF,
     domain::AbstractDomain,
     config::ActiveSetConfig,
@@ -1375,8 +1507,9 @@ function _finalize_bootstrap_active_set(
         metrics = PolyhedronMetrics(backend, n_cells; max_planes = max_planes)
         status = zeros_device(backend, Int32, n_cells)
         h_max_cur = Float64(maximum(active.cell_h))
+        h_min_cur = Float64(minimum(active.cell_h))
         r_init = max(12.0 * h_max_cur, 1.0)
-        mband = 3.5 * h_max_cur
+        mband = min(3.5 * h_max_cur, 5.0 * h_min_cur)
 
         for _ in 1:Int(config.lloyd_sweeps)
             build_voronoi_cells!(
@@ -1528,7 +1661,8 @@ function build_active_static_step(
     max_vertices::Integer = DEFAULT_MAX_VERTICES,
 )
     h_max_cur = length(active.cell_h) > 0 ? Float64(maximum(active.cell_h)) : 1.0
-    mband = mirror_band > 0.0 ? mirror_band : 3.5 * h_max_cur
+    h_min_cur = length(active.cell_h) > 0 ? Float64(minimum(active.cell_h)) : 1.0
+    mband = mirror_band > 0.0 ? mirror_band : min(3.5 * h_max_cur, 5.0 * h_min_cur)
     r_init = max(12.0 * h_max_cur, 1.0)
     return build_static_voronoi_step(
         active.gen_x, active.gen_y, active.gen_z, dt, domain;
@@ -1571,7 +1705,7 @@ function build_active_moving_step(
 )
     h_max_cur = length(active.cell_h) > 0 ? Float64(maximum(active.cell_h)) : 1.0
     h_min_cur = length(active.cell_h) > 0 ? Float64(minimum(active.cell_h)) : 1.0
-    mband = mirror_band > 0.0 ? mirror_band : 3.5 * h_max_cur
+    mband = mirror_band > 0.0 ? mirror_band : min(3.5 * h_max_cur, 5.0 * h_min_cur)
     wmargin = wall_margin > 0.0 ? wall_margin : 0.05 * h_min_cur
     r_init = max(12.0 * h_max_cur, 1.0)
     return build_moving_voronoi_step(

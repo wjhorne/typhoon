@@ -1,0 +1,87 @@
+[simulation]
+name = "turbulent_channel_wmles"
+max_steps = 30
+t_end = 0.5
+cfl = 0.35
+
+[parallel]
+backend = "auto"
+use_mpi = false
+
+[fluid]
+gamma = 1.4
+R_gas = 1.0
+mu = 1.0e-4
+Pr = 0.72
+
+[ambient]
+rho = 1.0
+p = 100.0
+u = 0.0
+v = 0.0
+w = 0.0
+open_bc = "uniform"
+
+[ambient.perturbation]
+type = "channel_poiseuille"
+u_bulk = 1.0
+perturbation_amp = 0.05
+
+[domain]
+type = "box"
+xmin = 0.0
+xmax = 2.0
+ymin = -1.0
+ymax = 1.0
+zmin = 0.0
+zmax = 1.0
+tag_xmin = "periodic"
+tag_xmax = "periodic"
+tag_ymin = "solid_wall"
+tag_ymax = "solid_wall"
+tag_zmin = "periodic"
+tag_zmax = "periodic"
+
+[domain.mesh]
+nx = 8
+ny = 8
+nz = 6
+jitter = 0.1
+seed = 42
+lloyd_sweeps = 2
+mesh_motion = "static"
+
+[wall]
+type = "wmles"
+velocity = [0.0, 0.0, 0.0]
+is_isothermal = false
+kappa_vk = 0.41
+B_log = 5.2
+Pr_t = 0.85
+
+[active_set]
+enabled = false
+
+[solver]
+scheme = "imex"
+limiter = "barth_jespersen"
+ma_limit = 0.3
+pcg_rtol = 1.0e-8
+pcg_atol = 1.0e-12
+pcg_max_iters = 300
+cfl_conv = 0.30
+cfl_exp = 0.35
+
+[turbulence]
+model = "wale"
+Cw = 0.325
+Pr_t = 0.85
+wmles_T_filter = 0.05
+body_force = [0.01, 0.0, 0.0]
+
+[output]
+directory = "outputs/turbulent_channel_wmles"
+vtkhdf_every = 0
+write_final_vtkhdf = true
+log_every = 10
+include_mu_t = true

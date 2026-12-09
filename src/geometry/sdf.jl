@@ -138,6 +138,225 @@ struct CylinderObstacleSDF <: AbstractFluidSDF
 end
 
 """
+    Quaternion64(w, x, y, z)
+
+Unit quaternion representing a 3D rigid-body rotation from body-fixed
+coordinates into world coordinates (`w` scalar part, `(x, y, z)` vector part).
+"""
+struct Quaternion64
+    w::Float64
+    x::Float64
+    y::Float64
+    z::Float64
+end
+
+Quaternion64() = Quaternion64(1.0, 0.0, 0.0, 0.0)
+
+"""
+    quat_normalize(q::Quaternion64) -> Quaternion64
+
+Normalize quaternion `q` to unit length, returning identity if degenerate.
+"""
+@inline function quat_normalize(q::Quaternion64)
+    n2 = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z
+    if n2 <= 1.0e-30
+        return Quaternion64(1.0, 0.0, 0.0, 0.0)
+    end
+    inv_n = 1.0 / sqrt(n2)
+    return Quaternion64(q.w * inv_n, q.x * inv_n, q.y * inv_n, q.z * inv_n)
+end
+
+"""
+    quat_from_axis_angle(ax, ay, az, angle) -> Quaternion64
+
+Construct a unit `Quaternion64` representing rotation by `angle` radians about
+the axis `(ax, ay, az)`.
+"""
+@inline function quat_from_axis_angle(ax::Real, ay::Real, az::Real, angle::Real)
+    axf = Float64(ax)
+    ayf = Float64(ay)
+    azf = Float64(az)
+    ang = Float64(angle)
+    n = sqrt(axf * axf + ayf * ayf + azf * azf)
+    if n <= 1.0e-15 || abs(ang) <= 1.0e-15
+        return Quaternion64(1.0, 0.0, 0.0, 0.0)
+    end
+    half = 0.5 * ang
+    s = sin(half) / n
+    return quat_normalize(Quaternion64(cos(half), axf * s, ayf * s, azf * s))
+end
+
+@inline quat_conj(q::Quaternion64) = Quaternion64(q.w, -q.x, -q.y, -q.z)
+
+@inline function quat_mul(a::Quaternion64, b::Quaternion64)
+    return Quaternion64(
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    )
+end
+
+"""
+    quat_rotate_vec(q::Quaternion64, vx, vy, vz) -> (rx, ry, rz)
+
+Rotate 3D vector `(vx, vy, vz)` from body frame into world frame using unit
+quaternion `q`.
+"""
+@inline function quat_rotate_vec(q::Quaternion64, vx::Float64, vy::Float64, vz::Float64)
+    tx = 2.0 * (q.y * vz - q.z * vy)
+    ty = 2.0 * (q.z * vx - q.x * vz)
+    tz = 2.0 * (q.x * vy - q.y * vx)
+    return (
+        vx + q.w * tx + (q.y * tz - q.z * ty),
+        vy + q.w * ty + (q.z * tx - q.x * tz),
+        vz + q.w * tz + (q.x * ty - q.y * tx),
+    )
+end
+
+"""
+    quat_inv_rotate_vec(q::Quaternion64, vx, vy, vz) -> (rx, ry, rz)
+
+Rotate 3D vector `(vx, vy, vz)` from world frame into body frame using `conj(q)`.
+"""
+@inline function quat_inv_rotate_vec(q::Quaternion64, vx::Float64, vy::Float64, vz::Float64)
+    return quat_rotate_vec(quat_conj(q), vx, vy, vz)
+end
+
+"""
+    quat_slerp(q0::Quaternion64, q1::Quaternion64, theta::Float64) -> Quaternion64
+
+Shortest-arc spherical linear interpolation between unit quaternions `q0` and
+`q1` at fraction `theta in [0, 1]`.
+"""
+@inline function quat_slerp(q0::Quaternion64, q1::Quaternion64, theta::Float64)
+    dot_q = q0.w * q1.w + q0.x * q1.x + q0.y * q1.y + q0.z * q1.z
+    q1w = q1.w
+    q1x = q1.x
+    q1y = q1.y
+    q1z = q1.z
+    if dot_q < 0.0
+        dot_q = -dot_q
+        q1w = -q1w
+        q1x = -q1x
+        q1y = -q1y
+        q1z = -q1z
+    end
+    if dot_q > 0.99999995
+        w0 = 1.0 - theta
+        return quat_normalize(Quaternion64(
+            w0 * q0.w + theta * q1w,
+            w0 * q0.x + theta * q1x,
+            w0 * q0.y + theta * q1y,
+            w0 * q0.z + theta * q1z,
+        ))
+    end
+    ang = acos(clamp(dot_q, -1.0, 1.0))
+    inv_sin = 1.0 / sin(ang)
+    w0 = sin((1.0 - theta) * ang) * inv_sin
+    w1 = sin(theta * ang) * inv_sin
+    return quat_normalize(Quaternion64(
+        w0 * q0.w + w1 * q1w,
+        w0 * q0.x + w1 * q1x,
+        w0 * q0.y + w1 * q1y,
+        w0 * q0.z + w1 * q1z,
+    ))
+end
+
+"""
+    quat_exp_step(q::Quaternion64, wx, wy, wz, dt) -> Quaternion64
+
+Advance unit quaternion `q` by body-frame angular velocity `(wx, wy, wz)` over
+time interval `dt` via the exact SO(3) exponential map.
+"""
+@inline function quat_exp_step(
+    q::Quaternion64,
+    wx::Float64,
+    wy::Float64,
+    wz::Float64,
+    dt::Float64,
+)
+    ox = wx * dt
+    oy = wy * dt
+    oz = wz * dt
+    theta = sqrt(ox * ox + oy * oy + oz * oz)
+    half = 0.5 * theta
+    if half < 1.0e-6
+        c = 1.0 - 0.5 * half * half
+        sinc_half = 0.5 * (1.0 - (half * half) / 6.0)
+        dq = Quaternion64(c, ox * sinc_half, oy * sinc_half, oz * sinc_half)
+    else
+        s = sin(half) / theta
+        dq = Quaternion64(cos(half), ox * s, oy * s, oz * s)
+    end
+    return quat_normalize(quat_mul(q, dq))
+end
+
+"""
+    CapsuleObstacleSDF(half_length, radius)
+
+Smooth curved 3D capsule obstacle centered at the origin along the local `x`
+axis (`x in [-half_length, +half_length]`) with spherical endcaps of `radius`:
+`phi(x) = dist_to_segment(x) - radius > 0` in fluid.
+"""
+struct CapsuleObstacleSDF <: AbstractFluidSDF
+    half_length::Float64
+    radius::Float64
+    function CapsuleObstacleSDF(half_length::Real, radius::Real)
+        hl = Float64(half_length)
+        r = Float64(radius)
+        hl >= 0.0 || error("CapsuleObstacleSDF requires half_length >= 0.0.")
+        r > 0.0 || error("CapsuleObstacleSDF requires radius > 0.0.")
+        return new(hl, r)
+    end
+end
+
+"""
+    StadiumObstacleSDF(half_length, radius)
+
+Smooth `z`-invariant 2D extruded capsule (stadium) obstacle centered at the
+origin along the local `x` axis (`x in [-half_length, +half_length]`) with
+cylindrical endcaps of `radius` for thin extruded 3D slab simulations:
+`phi(x, y, z) = dist_to_segment_xy(x, y) - radius > 0` in fluid.
+"""
+struct StadiumObstacleSDF <: AbstractFluidSDF
+    half_length::Float64
+    radius::Float64
+    function StadiumObstacleSDF(half_length::Real, radius::Real)
+        hl = Float64(half_length)
+        r = Float64(radius)
+        hl >= 0.0 || error("StadiumObstacleSDF requires half_length >= 0.0.")
+        r > 0.0 || error("StadiumObstacleSDF requires radius > 0.0.")
+        return new(hl, r)
+    end
+end
+
+"""
+    RigidBodySDF(inner, cx, cy, cz, quat)
+
+Rigid-body transformed `AbstractFluidSDF` placing local obstacle `inner` at
+world center `(cx, cy, cz)` with unit orientation quaternion `quat`.
+Fully `isbits` for on-device Voronoi mirror-ghost clipping and SDF queries.
+"""
+struct RigidBodySDF{S <: AbstractFluidSDF} <: AbstractFluidSDF
+    inner::S
+    cx::Float64
+    cy::Float64
+    cz::Float64
+    quat::Quaternion64
+end
+
+function RigidBodySDF(
+    inner::S,
+    cx::Real,
+    cy::Real,
+    cz::Real,
+    quat::Quaternion64 = Quaternion64(),
+) where {S <: AbstractFluidSDF}
+    return RigidBodySDF{S}(inner, Float64(cx), Float64(cy), Float64(cz), quat_normalize(quat))
+end
+
+"""
     CompositeSDF(components...)
 
 Composite fluid SDF defined as the fluid intersection
@@ -531,12 +750,18 @@ end
 @inline is_planar_sdf(::SphereObstacleSDF) = false
 @inline is_planar_sdf(::CylinderDuctSDF) = false
 @inline is_planar_sdf(::CylinderObstacleSDF) = false
+@inline is_planar_sdf(::CapsuleObstacleSDF) = false
+@inline is_planar_sdf(::StadiumObstacleSDF) = false
+@inline is_planar_sdf(rb::RigidBodySDF) = is_planar_sdf(rb.inner)
 
 @inline count_curved_components(::EmptySDF) = Int32(0)
 @inline count_curved_components(::PlaneSDF) = Int32(0)
 @inline count_curved_components(::SphereObstacleSDF) = Int32(1)
 @inline count_curved_components(::CylinderDuctSDF) = Int32(1)
 @inline count_curved_components(::CylinderObstacleSDF) = Int32(1)
+@inline count_curved_components(::CapsuleObstacleSDF) = Int32(1)
+@inline count_curved_components(::StadiumObstacleSDF) = Int32(1)
+@inline count_curved_components(rb::RigidBodySDF) = count_curved_components(rb.inner)
 @inline count_curved_components(c::CompositeSDF) = _count_curved_tuple(c.components)
 
 @inline _count_curved_tuple(::Tuple{}) = Int32(0)
@@ -602,6 +827,37 @@ end
     end
 end
 
+@inline function eval_sdf(s::CapsuleObstacleSDF, x::Float64, y::Float64, z::Float64)
+    px = clamp(x, -s.half_length, s.half_length)
+    dx = x - px
+    r = sqrt(dx * dx + y * y + z * z)
+    if r > 1.0e-15
+        inv_r = 1.0 / r
+        return (r - s.radius, dx * inv_r, y * inv_r, z * inv_r)
+    else
+        return (-s.radius, 0.0, 1.0, 0.0)
+    end
+end
+
+@inline function eval_sdf(s::StadiumObstacleSDF, x::Float64, y::Float64, z::Float64)
+    px = clamp(x, -s.half_length, s.half_length)
+    dx = x - px
+    r = sqrt(dx * dx + y * y)
+    if r > 1.0e-15
+        inv_r = 1.0 / r
+        return (r - s.radius, dx * inv_r, y * inv_r, 0.0)
+    else
+        return (-s.radius, 0.0, 1.0, 0.0)
+    end
+end
+
+@inline function eval_sdf(rb::RigidBodySDF, x::Float64, y::Float64, z::Float64)
+    lx, ly, lz = quat_inv_rotate_vec(rb.quat, x - rb.cx, y - rb.cy, z - rb.cz)
+    phi, lgx, lgy, lgz = eval_sdf(rb.inner, lx, ly, lz)
+    gx, gy, gz = quat_rotate_vec(rb.quat, lgx, lgy, lgz)
+    return (phi, gx, gy, gz)
+end
+
 @inline function _eval_composite_tuple(t::Tuple{}, x::Float64, y::Float64, z::Float64)
     return (Inf, 0.0, 0.0, 0.0)
 end
@@ -626,6 +882,15 @@ end
 end
 @inline function mirror_cutoff(s::CylinderDuctSDF, band::Float64)
     return min(band, 0.95 * s.radius)
+end
+@inline function mirror_cutoff(s::CapsuleObstacleSDF, band::Float64)
+    return min(band, 0.75 * s.radius)
+end
+@inline function mirror_cutoff(s::StadiumObstacleSDF, band::Float64)
+    return min(band, 0.75 * s.radius)
+end
+@inline function mirror_cutoff(rb::RigidBodySDF, band::Float64)
+    return mirror_cutoff(rb.inner, band)
 end
 @inline mirror_cutoff(::AbstractFluidSDF, band::Float64) = 0.0
 

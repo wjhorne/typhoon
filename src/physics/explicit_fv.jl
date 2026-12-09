@@ -1,5 +1,5 @@
 """
-    ExplicitFVConfig{L, O, W}
+    ExplicitFVConfig{L, O, W, T}
 
 Configuration for the moving-frame explicit all-speed finite-volume solver.
 
@@ -9,17 +9,20 @@ Fields:
 - `limiter::L`: polyhedral slope limiter (default `BarthJespersenLimiter()`)
 - `open_bc::O`: open boundary reference state provider (`FACE_OPEN`)
 - `wall_bc::W`: solid wall boundary condition (`FACE_SOLID_WALL`)
+- `turbulence::T`: subfilter-scale turbulence closure (default `NoTurbulenceModel()`)
 """
 struct ExplicitFVConfig{
     L <: AbstractSlopeLimiter,
     O <: AbstractOpenBC,
     W <: AbstractWallBC,
+    T <: AbstractTurbulenceModel,
 }
     eos::IdealGasEOS
     ma_limit::Float64
     limiter::L
     open_bc::O
     wall_bc::W
+    turbulence::T
 end
 
 function ExplicitFVConfig(;
@@ -28,22 +31,24 @@ function ExplicitFVConfig(;
     limiter::AbstractSlopeLimiter = BarthJespersenLimiter(),
     open_bc::AbstractOpenBC = UniformOpenBC(1.0, 0.0, 0.0, 0.0, 1.0),
     wall_bc::AbstractWallBC = SlipAdiabaticWallBC(),
+    turbulence::AbstractTurbulenceModel = NoTurbulenceModel(),
 )
     ma_limit >= 0.0 || error("ExplicitFVConfig requires ma_limit >= 0.0.")
-    return ExplicitFVConfig(eos, ma_limit, limiter, open_bc, wall_bc)
+    return ExplicitFVConfig(eos, ma_limit, limiter, open_bc, wall_bc, turbulence)
 end
 
 """
     ExplicitFVWorkspace{VF}
 
 Reusable device workspace holding primitive variables, cell gradients, slope
-limiters, canonical face fluxes, and fast star pressures for explicit FV steps
-(and Stage A predictor outputs consumed by M5 IMEX).
+limiters, subfilter eddy viscosity `mu_t`, canonical face fluxes, and fast star
+pressures for explicit FV steps (and Stage A predictor outputs consumed by M5 IMEX).
 """
 mutable struct ExplicitFVWorkspace{VF <: AbstractVector{Float64}}
     prim::PrimitiveState{VF}
     grads::PrimitiveGradients{VF}
     lims::PrimitiveLimiters{VF}
+    mu_t::VF
     flux_rho::VF
     flux_rhou::VF
     flux_rhov::VF
@@ -60,6 +65,7 @@ function ExplicitFVWorkspace(backend, n_cells::Integer, n_faces::Integer)
         PrimitiveState(backend, n_cells),
         PrimitiveGradients(backend, n_cells),
         PrimitiveLimiters(backend, n_cells),
+        zeros_device(backend, Float64, n_cells),
         fr,
         zeros_device(backend, Float64, nf),
         zeros_device(backend, Float64, nf),
@@ -80,6 +86,7 @@ function ensure_explicit_workspace!(
         ws.prim = PrimitiveState(backend, n_cells)
         ws.grads = PrimitiveGradients(backend, n_cells)
         ws.lims = PrimitiveLimiters(backend, n_cells)
+        ws.mu_t = zeros_device(backend, Float64, n_cells)
         ws.stage_state = EulerState(backend, n_cells)
     end
     if length(ws.flux_rho) < Int(n_faces)
@@ -95,11 +102,11 @@ function ensure_explicit_workspace!(
 end
 
 """
-    compute_explicit_face_fluxes!(ws, state, step, config; t=0.0)
+    compute_explicit_face_fluxes!(ws, state, step, config; t=0.0, wmles_filter=nothing)
 
-Decode primitives, evaluate WLSQ gradients and slope limiters (unless
-first-order and inviscid), and compute canonical area-integrated face fluxes
-on `step.graph_mid` on-device.
+Decode primitives, evaluate WLSQ gradients, subfilter eddy viscosity `mu_t`,
+and slope limiters (unless first-order, inviscid, and non-turbulent), and
+compute canonical area-integrated face fluxes on `step.graph_mid` on-device.
 """
 function compute_explicit_face_fluxes!(
     ws::ExplicitFVWorkspace,
@@ -107,6 +114,7 @@ function compute_explicit_face_fluxes!(
     step::MovingVoronoiStep,
     config::ExplicitFVConfig;
     t::Float64 = 0.0,
+    wmles_filter::Union{Nothing, WMLESFilterState} = nothing,
 )
     graph = step.graph_mid
     n_cells = Int(graph.n_cells)
@@ -117,7 +125,8 @@ function compute_explicit_face_fluxes!(
     backend = KernelAbstractions.get_backend(state.rho)
     conserved_to_primitive!(ws.prim, state, config.eos)
 
-    need_grads = !(config.limiter isa FirstOrderLimiter) || (config.eos.mu > 0.0)
+    has_turb = is_turbulence_active(config.turbulence)
+    need_grads = !(config.limiter isa FirstOrderLimiter) || (config.eos.mu > 0.0) || has_turb
     if need_grads
         compute_wlsq_gradients!(
             ws.grads,
@@ -132,6 +141,8 @@ function compute_explicit_face_fluxes!(
             step.face_dist,
         )
     end
+
+    compute_wale_eddy_viscosity!(ws.mu_t, ws.prim, ws.grads, step.vol_mid, config.turbulence)
 
     if config.limiter isa FirstOrderLimiter
         fill!(ws.lims.rho, 0.0)
@@ -156,6 +167,13 @@ function compute_explicit_face_fluxes!(
             config.limiter,
         )
     end
+
+    use_filt = (wmles_filter !== nothing) && wmles_filter.initialized && (length(wmles_filter.rho) == n_cells)
+    filt_rho = use_filt ? wmles_filter.rho : ws.prim.rho
+    filt_u = use_filt ? wmles_filter.u : ws.prim.u
+    filt_v = use_filt ? wmles_filter.v : ws.prim.v
+    filt_w = use_filt ? wmles_filter.w : ws.prim.w
+    filt_T = use_filt ? wmles_filter.T : ws.prim.T
 
     if n_faces > 0
         compute_explicit_face_fluxes_kernel!(backend)(
@@ -200,10 +218,18 @@ function compute_explicit_face_fluxes!(
             graph.face_cz,
             step.face_wn,
             step.face_dist,
+            ws.mu_t,
+            filt_rho,
+            filt_u,
+            filt_v,
+            filt_w,
+            filt_T,
             config.eos,
             config.ma_limit,
             config.open_bc,
             config.wall_bc,
+            has_turb,
+            turbulence_prandtl(config.turbulence),
             t;
             ndrange = n_faces,
         )
@@ -213,7 +239,7 @@ function compute_explicit_face_fluxes!(
 end
 
 """
-    advance_explicit_fv_step!(state_next, state, step, config; workspace=nothing, t=0.0) -> ExplicitFVWorkspace
+    advance_explicit_fv_step!(state_next, state, step, config; workspace=nothing, t=0.0, wmles_filter=nothing) -> ExplicitFVWorkspace
 
 Execute Stage A explicit moving-frame finite-volume predictor update on-device:
 `V_i^{n+1} U_i^* = V_i^n U_i^n - dt * sum_{f in dV_i} s_{i,f} F^*_{U,f} A_f`.
@@ -228,6 +254,7 @@ function advance_explicit_fv_step!(
     config::ExplicitFVConfig;
     workspace::Union{Nothing, ExplicitFVWorkspace} = nothing,
     t::Float64 = 0.0,
+    wmles_filter::Union{Nothing, WMLESFilterState} = nothing,
 )
     graph = step.graph_mid
     n_cells = Int(graph.n_cells)
@@ -235,7 +262,7 @@ function advance_explicit_fv_step!(
     backend = KernelAbstractions.get_backend(state.rho)
     ws = workspace === nothing ? ExplicitFVWorkspace(backend, n_cells, n_faces) : workspace
 
-    compute_explicit_face_fluxes!(ws, state, step, config; t = t)
+    compute_explicit_face_fluxes!(ws, state, step, config; t = t, wmles_filter = wmles_filter)
 
     if n_cells > 0
         apply_fv_update_kernel!(backend)(
@@ -342,6 +369,7 @@ function advance_explicit_fv_ssprk2!(
     config::ExplicitFVConfig;
     workspace::Union{Nothing, ExplicitFVWorkspace} = nothing,
     t::Float64 = 0.0,
+    wmles_filter::Union{Nothing, WMLESFilterState} = nothing,
 )
     graph = step.graph_mid
     n_cells = Int(graph.n_cells)
@@ -351,8 +379,8 @@ function advance_explicit_fv_ssprk2!(
     ensure_explicit_workspace!(ws, n_cells, n_faces)
     n_cells == 0 && return ws
 
-    advance_explicit_fv_step!(ws.stage_state, state, step, config; workspace = ws, t = t)
-    compute_explicit_face_fluxes!(ws, ws.stage_state, step, config; t = t + step.dt)
+    advance_explicit_fv_step!(ws.stage_state, state, step, config; workspace = ws, t = t, wmles_filter = wmles_filter)
+    compute_explicit_face_fluxes!(ws, ws.stage_state, step, config; t = t + step.dt, wmles_filter = wmles_filter)
 
     apply_ssprk2_stage2_kernel!(backend)(
         state_next.rho,

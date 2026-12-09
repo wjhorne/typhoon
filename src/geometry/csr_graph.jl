@@ -136,6 +136,7 @@ end
     @Const(m_face_cx),
     @Const(m_face_cy),
     @Const(m_face_cz),
+    n_owned::Int32,
 )
     cell_idx = Int32(@index(Global))
     @inbounds begin
@@ -165,7 +166,7 @@ end
                     face_cx[out] = m_face_cx[cell_idx, p]
                     face_cy[out] = m_face_cy[cell_idx, p]
                     face_cz[out] = m_face_cz[cell_idx, p]
-                    face_inc_counts[out] = nbr > Int32(0) ? Int32(2) : Int32(1)
+                    face_inc_counts[out] = (nbr > Int32(0) && nbr <= n_owned) ? Int32(2) : Int32(1)
                 end
             end
         end
@@ -334,7 +335,8 @@ function extract_face_graph(ws::PolyhedronWorkspace, metrics::PolyhedronMetrics)
         metrics.face_nz,
         metrics.face_cx,
         metrics.face_cy,
-        metrics.face_cz;
+        metrics.face_cz,
+        Int32(n_cells);
         ndrange = n_cells,
     )
 

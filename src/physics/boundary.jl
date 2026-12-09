@@ -171,6 +171,19 @@ end
     return (wn * nx, wn * ny, wn * nz)
 end
 
+@inline function eval_wall_velocity(
+    bc::AbstractWallBC,
+    cx::Float64,
+    cy::Float64,
+    cz::Float64,
+    nx::Float64,
+    ny::Float64,
+    nz::Float64,
+    wn::Float64,
+)
+    return eval_wall_tangential_velocity(bc, nx, ny, nz, wn)
+end
+
 @inline eval_wall_temperature(bc::NoSlipIsothermalWallBC) = bc.T_wall
 @inline eval_wall_temperature(::AbstractWallBC) = 0.0
 

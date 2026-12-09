@@ -30,3 +30,7 @@ JuliaLocalPreferences.toml
 
 # Conda environment and metadata created in the project directory by the CondaPkg package
 .CondaPkg/
+
+# Generated simulation outputs and large VTKHDF mesh/field dumps
+*.vtkhdf
+outputs/

@@ -97,6 +97,25 @@ case "${cmd}" in
         target="${2:-scripts/check_env.jl}"
         run_container mpiexec -n "${np}" julia --project=/workspace "${target}"
         ;;
+    run)
+        case_file="${1:-}"
+        if [[ -z "${case_file}" ]]; then
+            echo "Usage: ./scripts/typhoon run <case.toml> [--max-steps N] [--t-end T] [--backend auto|cpu|cuda] [--output-dir DIR]" >&2
+            exit 1
+        fi
+        shift
+        run_container julia --project=/workspace /workspace/scripts/run_case.jl "${case_file}" "$@"
+        ;;
+    run-mpi)
+        np="${1:-}"
+        case_file="${2:-}"
+        if [[ -z "${np}" || -z "${case_file}" ]]; then
+            echo "Usage: ./scripts/typhoon run-mpi <np> <case.toml> [--max-steps N] [--t-end T] [--backend auto|cpu|cuda] [--output-dir DIR]" >&2
+            exit 1
+        fi
+        shift 2
+        run_container mpiexec -n "${np}" julia --project=/workspace /workspace/scripts/run_case.jl "${case_file}" "$@"
+        ;;
     exec)
         run_container "$@"
         ;;
@@ -118,6 +137,8 @@ Commands:
   test-cred             Run credibility tests (test/credibility/)
   test-one <file>       Run a single test file (default: test/unit/test_smoke.jl)
   test-mpi [np] [file]  Run a Julia script under mpiexec (default: 2 scripts/check_env.jl)
+  run <case.toml>       Run a typhoon TOML input deck (optional --max-steps/--t-end/--backend/--output-dir)
+  run-mpi <np> <toml>   Run a bounded typhoon TOML input deck across <np> MPI ranks
   exec <cmd...>         Run an arbitrary command inside the container
   clean-depot           Remove the persistent Julia depot volume
 

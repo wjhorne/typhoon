@@ -1,13 +1,3 @@
-"""
-    smoothstep01(z::Float64) -> Float64
-
-Evaluate the cubic Hermite smoothstep `3t^2 - 2t^3` with `t = clamp(z, 0, 1)`.
-"""
-@inline function smoothstep01(z::Float64)
-    t = clamp(z, 0.0, 1.0)
-    return t * t * (3.0 - 2.0 * t)
-end
-
 @inline function safe_specific_enthalpy(
     eos::IdealGasEOS,
     rho_star::Float64,
@@ -39,8 +29,9 @@ struct IMEXConfig{
     L <: AbstractSlopeLimiter,
     O <: AbstractOpenBC,
     W <: AbstractWallBC,
+    T <: AbstractTurbulenceModel,
 }
-    fv::ExplicitFVConfig{L, O, W}
+    fv::ExplicitFVConfig{L, O, W, T}
     cfl_stiff_lo::Float64
     cfl_stiff_hi::Float64
     sigma_p_lo::Float64
@@ -535,7 +526,10 @@ end
     @Const(face_nz),
     @Const(face_wn),
     @Const(face_dist),
-    mu_eff::Float64,
+    @Const(mu_t),
+    mu_eff_lam::Float64,
+    turb_cfl_factor::Float64,
+    has_mu_t::Bool,
 )
     c = Int32(@index(Global))
     @inbounds begin
@@ -546,6 +540,7 @@ end
         vc = v[c]
         wc = w[c]
         vol = max(volume[c], 1.0e-30)
+        mu_eff = mu_eff_lam + (has_mu_t ? (mu_t[c] * turb_cfl_factor) : 0.0)
 
         conv_sum = 0.0
         visc_sum = 0.0
@@ -671,7 +666,12 @@ function compute_imex_dt(
     compute_imex_sensors!(ws, ws.fv_ws.prim, ws.fv_ws.grads, step, config; dt = step.dt, t = t)
 
     eos = config.fv.eos
-    mu_eff = eos.mu > 0.0 ? eos.mu * max(4.0 / 3.0, eos.gamma / eos.Pr) : 0.0
+    has_turb = is_turbulence_active(config.fv.turbulence)
+    if has_turb
+        compute_wale_eddy_viscosity!(ws.fv_ws.mu_t, ws.fv_ws.prim, ws.fv_ws.grads, step.vol_mid, config.fv.turbulence)
+    end
+    mu_eff_lam = eos.mu > 0.0 ? eos.mu * max(4.0 / 3.0, eos.gamma / eos.Pr) : 0.0
+    turb_factor = max(4.0 / 3.0, eos.gamma / turbulence_prandtl(config.fv.turbulence))
     compute_imex_conv_inv_dt_kernel!(backend)(
         ws.cell_inv_dt,
         ws.fv_ws.prim.rho,
@@ -691,7 +691,10 @@ function compute_imex_dt(
         graph.face_nz,
         step.face_wn,
         step.face_dist,
-        mu_eff;
+        ws.fv_ws.mu_t,
+        mu_eff_lam,
+        turb_factor,
+        has_turb;
         ndrange = n_cells,
     )
 
@@ -1481,6 +1484,7 @@ function advance_imex_step!(
     config::IMEXConfig;
     workspace::Union{Nothing, IMEXWorkspace} = nothing,
     t::Float64 = 0.0,
+    wmles_filter::Union{Nothing, WMLESFilterState} = nothing,
 )
     graph = step.graph_mid
     n_cells = Int(graph.n_cells)
@@ -1498,9 +1502,9 @@ function advance_imex_step!(
         )
     end
 
-    compute_explicit_face_fluxes!(ws.fv_ws, state, step, config.fv; t = t)
+    compute_explicit_face_fluxes!(ws.fv_ws, state, step, config.fv; t = t, wmles_filter = wmles_filter)
 
-    if (config.fv.limiter isa FirstOrderLimiter) && (config.fv.eos.mu <= 0.0)
+    if (config.fv.limiter isa FirstOrderLimiter) && (config.fv.eos.mu <= 0.0) && !is_turbulence_active(config.fv.turbulence)
         compute_wlsq_gradients!(
             ws.fv_ws.grads,
             ws.fv_ws.prim,
@@ -1585,6 +1589,7 @@ function advance_imex_rk2!(
     config::IMEXConfig;
     workspace::Union{Nothing, IMEXWorkspace} = nothing,
     t::Float64 = 0.0,
+    wmles_filter::Union{Nothing, WMLESFilterState} = nothing,
 )
     graph = step.graph_mid
     n_cells = Int(graph.n_cells)
@@ -1602,13 +1607,13 @@ function advance_imex_rk2!(
         )
     end
 
-    res1 = advance_imex_step!(ws.rk_stage1, state, step, config; workspace = ws, t = t)
+    res1 = advance_imex_step!(ws.rk_stage1, state, step, config; workspace = ws, t = t, wmles_filter = wmles_filter)
     copyto!(ws.p_ref, ws.fv_ws.prim.p)
 
     t_s2 = t + step.dt
-    compute_explicit_face_fluxes!(ws.fv_ws, ws.rk_stage1, step, config.fv; t = t_s2)
+    compute_explicit_face_fluxes!(ws.fv_ws, ws.rk_stage1, step, config.fv; t = t_s2, wmles_filter = wmles_filter)
 
-    if (config.fv.limiter isa FirstOrderLimiter) && (config.fv.eos.mu <= 0.0)
+    if (config.fv.limiter isa FirstOrderLimiter) && (config.fv.eos.mu <= 0.0) && !is_turbulence_active(config.fv.turbulence)
         compute_wlsq_gradients!(
             ws.fv_ws.grads,
             ws.fv_ws.prim,

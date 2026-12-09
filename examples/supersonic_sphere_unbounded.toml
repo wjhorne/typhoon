@@ -1,0 +1,71 @@
+[simulation]
+name = "supersonic_sphere_unbounded"
+max_steps = 40
+t_end = 0.25
+cfl = 0.4
+max_planes = 64
+max_vertices = 256
+
+[parallel]
+backend = "auto"
+use_mpi = false
+
+[fluid]
+gamma = 1.4
+R_gas = 1.0
+mu = 0.0
+Pr = 0.72
+
+[ambient]
+rho = 1.0
+p = 1.0
+mach = 2.0
+alpha_deg = 0.0
+open_bc = "uniform"
+
+[domain]
+type = "unbounded"
+
+[[bodies]]
+name = "sphere"
+type = "sphere"
+center = [0.0, 0.0, 0.0]
+radius = 0.20
+motion = "static"
+wall_bc = "slip"
+
+[active_set]
+enabled = true
+h0 = 0.05
+growth_rate = 0.25
+h_max = 0.25
+collar_layers = 4
+guard_hops = 2
+prune_deadband_hops = 3
+eps_grow = 5.0e-3
+eps_prune = 1.0e-3
+prune_hyst_steps = 4
+far_coarsen_factor = 3.5
+max_wake_distance = 1.2
+lloyd_sweeps = 2
+adapt_every = 2
+mesh_motion = "static"
+
+[solver]
+scheme = "imex"
+limiter = "barth_jespersen"
+ma_limit = 0.3
+pcg_rtol = 1.0e-8
+pcg_atol = 1.0e-12
+pcg_max_iters = 200
+cfl_conv = 0.4
+cfl_exp = 0.4
+
+[turbulence]
+model = "none"
+
+[output]
+directory = "outputs/supersonic_sphere"
+vtkhdf_every = 0
+write_final_vtkhdf = true
+log_every = 10
