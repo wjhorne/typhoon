@@ -129,12 +129,14 @@ end
     @Const(cell_scale),
     @Const(is_empty),
     max_planes::Int32,
+    cell_offset::Int32,
 )
     cell_idx = Int32(@index(Global))
     @inbounds begin
-        gx = gen_x[cell_idx]
-        gy = gen_y[cell_idx]
-        gz = gen_z[cell_idx]
+        g_idx = cell_idx + cell_offset
+        gx = gen_x[g_idx]
+        gy = gen_y[g_idx]
+        gz = gen_z[g_idx]
         np = n_planes[cell_idx]
         nv = n_vertices[cell_idx]
 
@@ -334,19 +336,25 @@ end
 end
 
 """
-    compute_polyhedron_metrics!(metrics, ws, gen_x, gen_y, gen_z)
+    compute_polyhedron_metrics!(metrics, ws, gen_x, gen_y, gen_z; cell_offset=0, n_cells=Int(ws.n_cells))
 
 Compute exact 3D face areas, outward unit normals, face centroids, cell
 volumes, cell centroids, watertightness closure residuals, and bounding
-security radii squared for every cell in `ws` on the active compute backend.
+security radii squared for `n_cells` polyhedra in `ws` on the active compute
+backend. When `cell_offset > 0`, generator origins are read from
+`(cell_offset + 1):(cell_offset + n_cells)` to support chunked streaming.
 """
 function compute_polyhedron_metrics!(
     metrics::PolyhedronMetrics,
     ws::PolyhedronWorkspace{MaxP, MaxV},
     gen_x::AbstractVector{Float64},
     gen_y::AbstractVector{Float64},
-    gen_z::AbstractVector{Float64},
+    gen_z::AbstractVector{Float64};
+    cell_offset::Integer = 0,
+    n_cells::Integer = Int(ws.n_cells),
 ) where {MaxP, MaxV}
+    nc = Int(n_cells)
+    nc <= 0 && return nothing
     backend = KernelAbstractions.get_backend(ws.plane_nx)
     kernel = compute_polyhedron_metrics_kernel!(backend)
     kernel(
@@ -384,8 +392,54 @@ function compute_polyhedron_metrics!(
         ws.n_vertices,
         ws.cell_scale,
         ws.is_empty,
-        Int32(MaxP);
-        ndrange = Int(ws.n_cells),
+        Int32(MaxP),
+        Int32(cell_offset);
+        ndrange = nc,
     )
+    return nothing
+end
+
+"""
+    free_polyhedron_scratch!(ws::PolyhedronWorkspace, metrics::PolyhedronMetrics)
+
+Eagerly release device memory owned by temporary clipping scratch containers
+`ws` and `metrics` back to the CUDA pool (no-op on CPU).
+"""
+function free_polyhedron_scratch!(ws::PolyhedronWorkspace, metrics::PolyhedronMetrics)
+    free_device_array!(ws.plane_nx)
+    free_device_array!(ws.plane_ny)
+    free_device_array!(ws.plane_nz)
+    free_device_array!(ws.plane_d)
+    free_device_array!(ws.plane_neighbor)
+    free_device_array!(ws.plane_tag)
+    free_device_array!(ws.n_planes)
+    free_device_array!(ws.vert_x)
+    free_device_array!(ws.vert_y)
+    free_device_array!(ws.vert_z)
+    free_device_array!(ws.vert_p1)
+    free_device_array!(ws.vert_p2)
+    free_device_array!(ws.vert_p3)
+    free_device_array!(ws.n_vertices)
+    free_device_array!(ws.cell_scale)
+    free_device_array!(ws.is_empty)
+
+    free_device_array!(metrics.volume)
+    free_device_array!(metrics.centroid_x)
+    free_device_array!(metrics.centroid_y)
+    free_device_array!(metrics.centroid_z)
+    free_device_array!(metrics.surface_area)
+    free_device_array!(metrics.closure_err_x)
+    free_device_array!(metrics.closure_err_y)
+    free_device_array!(metrics.closure_err_z)
+    free_device_array!(metrics.max_radius_sq)
+    free_device_array!(metrics.n_active_faces)
+    free_device_array!(metrics.face_area)
+    free_device_array!(metrics.face_nx)
+    free_device_array!(metrics.face_ny)
+    free_device_array!(metrics.face_nz)
+    free_device_array!(metrics.face_cx)
+    free_device_array!(metrics.face_cy)
+    free_device_array!(metrics.face_cz)
+    free_device_array!(metrics.face_active)
     return nothing
 end

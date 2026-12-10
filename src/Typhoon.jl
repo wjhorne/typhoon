@@ -17,7 +17,7 @@ using StaticArrays
 using TOML
 
 export CPU, CUDABackend
-export default_backend, allocate_device, zeros_device, to_device, to_host, synchronize_backend
+export default_backend, allocate_device, zeros_device, to_device, to_host, synchronize_backend, free_device_array!
 export FACE_INTERIOR, FACE_SOLID_WALL, FACE_PERIODIC, FACE_OPEN
 export DEFAULT_MAX_PLANES, DEFAULT_MAX_VERTICES
 export PolyhedronWorkspace, PolyhedronMetrics
@@ -33,10 +33,15 @@ export unbounded_domain, unbounded_slab_domain, unbounded_channel_domain
 export is_unbounded_x, is_unbounded_y, is_unbounded_z, has_unbounded_axis, estimate_cloud_spacing
 export domain_lengths, domain_volume, point_inside_domain_and_sdf
 export morton_encode_3d, compute_morton_keys!, compute_morton_keys_bounds!, compute_morton_keys_fixed!, SpatialGrid, build_spatial_grid
-export build_voronoi_cells!
+export MortonLBVH, build_morton_lbvh, free_lbvh!
+export kokkos_clipper_available
+export DEFAULT_VORONOI_CHUNK_SIZE, build_voronoi_cells!, CompactVoronoiMesh, build_voronoi_compact
 export FaceGraph, extract_face_graph, check_face_reciprocity, compute_csr_closure_residuals
 export compute_lloyd_velocity!, lloyd_relax_step!
-export PCGResult, PCGWorkspace, solve_pcg!, solve_distributed_pcg!
+export PCGResult, PCGWorkspace, free_pcg_workspace!, solve_pcg!, solve_distributed_pcg!
+export AMGConfig, AMGLevelMatrix, AMGProlongation, AMGCoarseDirect, AMGLevel, AMGHierarchy
+export build_amg_level0_from_graph, compute_pairwise_aggregates, assemble_galerkin_coarse_matrix
+export build_amg_hierarchy, apply_amg_matrix!, apply_amg_preconditioner!, free_amg_hierarchy!, resolve_preconditioner_choice
 export FaceTopologyStats, MovingVoronoiStep, interpolate_sdf
 export advance_generators!, classify_face_topology
 export reconcile_moving_voronoi_step, build_moving_voronoi_step
@@ -68,14 +73,14 @@ export active_collar_radius, morton_poisson_disk_filter, update_virtual_ambient_
 export bootstrap_active_collar, bootstrap_active_region
 export build_active_static_step, build_active_moving_step, commit_active_motion!
 export compute_perturbation_sensor!, cull_sliver_cells!, adapt_active_set!
-export DistributedHaloMap, DistributedVoronoiMesh
-export exchange_halo!, exchange_state_halo!, exchange_primitive_halo!, exchange_gradient_halo!, exchange_limiter_halo!
+export bind_mpi_gpu_device!, detect_cuda_aware_mpi, HaloCommBuffers, DistributedHaloMap, DistributedVoronoiMesh
+export exchange_packed_halos!, exchange_halo!, exchange_state_halo!, exchange_primitive_halo!, exchange_gradient_halo!, exchange_limiter_halo!
 export partition_generators_morton, build_distributed_voronoi
 export compute_distributed_conserved_totals
 export advance_distributed_explicit_fv_step!, advance_distributed_imex_step!, build_distributed_moving_voronoi_step
 export VTK_CELL_TYPE_POLYHEDRON, write_vtkhdf_polyhedra, write_vtkhdf_polyhedra_parallel
 export PerturbationSpec, MeshInitSpec, BodySpec, ActiveSetRunSpec, SolverSpec, OutputSpec
-export SimulationCase, SimulationResult, parse_case_toml, load_case_toml, run_simulation!
+export SimulationCase, SimulationResult, parse_case_toml, load_case_toml, run_simulation!, generate_bounded_lattice_points_distributed
 
 include("backend.jl")
 include("solvers/pcg.jl")
@@ -83,8 +88,11 @@ include("geometry/polyhedron.jl")
 include("geometry/metrics.jl")
 include("geometry/sdf.jl")
 include("geometry/spatial_hash.jl")
+include("geometry/lbvh.jl")
 include("geometry/voronoi.jl")
 include("geometry/csr_graph.jl")
+include("solvers/amg.jl")
+include("geometry/kokkos_clipper.jl")
 include("geometry/lloyd.jl")
 include("geometry/moving_voronoi.jl")
 include("physics/eos.jl")

@@ -502,3 +502,64 @@ function write_vtkhdf_polyhedra_parallel(
         n_polyhedron_to_face_ids = tot_p2f,
     )
 end
+
+"""
+    write_vtkhdf_polyhedra_parallel(filepath, mesh::DistributedVoronoiMesh, state, eos, domain; sdf=EmptySDF(), mirror_band=0.0, time=0.0, extra_cell_scalars=NamedTuple(), max_planes=DEFAULT_MAX_PLANES, max_vertices=DEFAULT_MAX_VERTICES)
+
+Write a parallel multi-partition VTKHDF snapshot directly from a
+`DistributedVoronoiMesh`. Reuses `mesh.ws` and `mesh.metrics` when present, or
+reconstructs owned rank-local polyhedra on-the-fly and immediately frees the
+temporary scratch buffers when `mesh` was built in compact streaming mode
+(`keep_polyhedra = false`).
+"""
+function write_vtkhdf_polyhedra_parallel(
+    filepath::AbstractString,
+    mesh::DistributedVoronoiMesh,
+    state::EulerState,
+    eos::IdealGasEOS,
+    domain::AbstractDomain;
+    sdf::AbstractFluidSDF = EmptySDF(),
+    mirror_band::Float64 = 0.0,
+    time::Float64 = 0.0,
+    extra_cell_scalars::NamedTuple = NamedTuple(),
+    max_planes::Integer = DEFAULT_MAX_PLANES,
+    max_vertices::Integer = DEFAULT_MAX_VERTICES,
+)
+    comm = mesh.halo.comm
+    if mesh.ws !== nothing && mesh.metrics !== nothing
+        return write_vtkhdf_polyhedra_parallel(
+            filepath, mesh.ws, mesh.metrics,
+            mesh.gen_x, mesh.gen_y, mesh.gen_z,
+            state, eos, comm;
+            time = time,
+            extra_cell_scalars = extra_cell_scalars,
+        )
+    end
+
+    backend = KernelAbstractions.get_backend(mesh.gen_x)
+    n_owned = Int(mesh.halo.n_owned)
+    ws_tmp = PolyhedronWorkspace(backend, n_owned; max_planes = max_planes, max_vertices = max_vertices)
+    metrics_tmp = PolyhedronMetrics(backend, n_owned; max_planes = max_planes)
+    status_tmp = zeros_device(backend, Int32, n_owned)
+
+    if n_owned > 0
+        build_voronoi_cells!(
+            ws_tmp, metrics_tmp, status_tmp,
+            mesh.gen_x, mesh.gen_y, mesh.gen_z, domain;
+            sdf = sdf,
+            mirror_band = mirror_band,
+        )
+        Int(maximum(abs.(status_tmp))) == 0 || error("VTKHDF parallel polyhedron rebuild failed with non-zero status.")
+    end
+    free_device_array!(status_tmp)
+
+    summary = write_vtkhdf_polyhedra_parallel(
+        filepath, ws_tmp, metrics_tmp,
+        mesh.gen_x, mesh.gen_y, mesh.gen_z,
+        state, eos, comm;
+        time = time,
+        extra_cell_scalars = extra_cell_scalars,
+    )
+    free_polyhedron_scratch!(ws_tmp, metrics_tmp)
+    return summary
+end

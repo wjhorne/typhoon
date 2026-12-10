@@ -436,17 +436,14 @@ function build_static_voronoi_step(
     init_radius::Float64 = 0.0,
     max_planes::Integer = DEFAULT_MAX_PLANES,
     max_vertices::Integer = DEFAULT_MAX_VERTICES,
+    chunk_size::Integer = DEFAULT_VORONOI_CHUNK_SIZE,
+    spatial_index::Symbol = :auto,
+    clipper_backend::Symbol = :auto,
 )
     backend = KernelAbstractions.get_backend(gen_x)
     n_cells = length(gen_x)
-    ws = PolyhedronWorkspace(backend, n_cells; max_planes = max_planes, max_vertices = max_vertices)
-    metrics = PolyhedronMetrics(backend, n_cells; max_planes = max_planes)
-    status = zeros_device(backend, Int32, n_cells)
-
-    build_voronoi_cells!(
-        ws,
-        metrics,
-        status,
+    mesh = build_voronoi_compact(
+        backend,
         gen_x,
         gen_y,
         gen_z,
@@ -458,19 +455,22 @@ function build_static_voronoi_step(
         ambient_y = ambient_y,
         ambient_z = ambient_z,
         init_radius = init_radius,
+        max_planes = max_planes,
+        max_vertices = max_vertices,
+        chunk_size = chunk_size,
+        extract_graph = true,
+        spatial_index = spatial_index,
+        clipper_backend = clipper_backend,
     )
-    Int(maximum(abs.(status))) == 0 || error("Static Voronoi construction reported non-zero status code.")
-    graph = extract_face_graph(ws, metrics)
+    graph = mesh.graph
     n_faces = Int(graph.n_faces)
 
     face_dist = zeros_device(backend, Float64, n_faces)
     if n_faces > 0
-        compute_static_face_dist_kernel!(backend)(
+        compute_static_face_dist_compact_kernel!(backend)(
             face_dist,
-            graph.face_owner,
-            graph.face_owner_plane,
             graph.face_tag,
-            ws.plane_d;
+            mesh.face_plane_d;
             ndrange = n_faces,
         )
     end
@@ -478,7 +478,7 @@ function build_static_voronoi_step(
     gx = copy(gen_x)
     gy = copy(gen_y)
     gz = copy(gen_z)
-    vol = copy(metrics.volume)
+    vol = mesh.volume
     zero_c = zeros_device(backend, Float64, n_cells)
     zero_f = zeros_device(backend, Float64, n_faces)
 
@@ -489,9 +489,9 @@ function build_static_voronoi_step(
         gx, gy, gz,
         zero_c, zero_c, zero_c,
         vol, vol, vol,
-        copy(metrics.centroid_x),
-        copy(metrics.centroid_y),
-        copy(metrics.centroid_z),
+        mesh.centroid_x,
+        mesh.centroid_y,
+        mesh.centroid_z,
         graph,
         zero_f,
         zero_f,
@@ -518,6 +518,23 @@ end
         p = face_owner_plane[f]
         tag = face_tag[f]
         d_loc = plane_d[o, p]
+        if tag == FACE_INTERIOR || tag == FACE_PERIODIC
+            face_dist[f] = max(-2.0 * d_loc, 1.0e-15)
+        else
+            face_dist[f] = max(-d_loc, 1.0e-15)
+        end
+    end
+end
+
+@kernel function compute_static_face_dist_compact_kernel!(
+    face_dist,
+    @Const(face_tag),
+    @Const(face_plane_d),
+)
+    f = Int32(@index(Global))
+    @inbounds begin
+        tag = face_tag[f]
+        d_loc = face_plane_d[f]
         if tag == FACE_INTERIOR || tag == FACE_PERIODIC
             face_dist[f] = max(-2.0 * d_loc, 1.0e-15)
         else

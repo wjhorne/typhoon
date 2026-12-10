@@ -43,8 +43,34 @@ RUN curl -fsSL "https://github.com/HDFGroup/hdf5/releases/download/hdf5_${HDF5_V
 COPY --from=julia-dist /usr/local/julia /opt/julia
 RUN chmod -R a+rX /opt/julia
 
-ENV PATH="/opt/julia/bin:/opt/hdf5/bin:${PATH}" \
-    LD_LIBRARY_PATH="/opt/hdf5/lib:${LD_LIBRARY_PATH}" \
+ARG KOKKOS_VERSION=4.5.01
+ARG KOKKOS_ARCH=ADA89
+RUN curl -fsSL "https://github.com/kokkos/kokkos/releases/download/${KOKKOS_VERSION}/kokkos-${KOKKOS_VERSION}.tar.gz" \
+        -o /tmp/kokkos.tar.gz \
+    && tar -xzf /tmp/kokkos.tar.gz -C /tmp \
+    && cmake -S "/tmp/kokkos-${KOKKOS_VERSION}" -B /tmp/kokkos-build \
+        -DCMAKE_CXX_COMPILER="/tmp/kokkos-${KOKKOS_VERSION}/bin/nvcc_wrapper" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/opt/kokkos \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DBUILD_SHARED_LIBS=ON \
+        -DKokkos_ENABLE_CUDA=ON \
+        -DKokkos_ENABLE_CUDA_LAMBDA=ON \
+        -DKokkos_ENABLE_CUDA_CONSTEXPR=ON \
+        -DKokkos_ENABLE_OPENMP=ON \
+        -DKokkos_ENABLE_SERIAL=ON \
+        -DKokkos_ENABLE_TESTS=OFF \
+        -DKokkos_ENABLE_EXAMPLES=OFF \
+        "-DKokkos_ARCH_${KOKKOS_ARCH}=ON" \
+    && cmake --build /tmp/kokkos-build -j"$(nproc)" \
+    && cmake --install /tmp/kokkos-build \
+    && rm -rf /tmp/kokkos.tar.gz "/tmp/kokkos-${KOKKOS_VERSION}" /tmp/kokkos-build \
+    && chmod -R a+rX /opt/kokkos
+
+ENV PATH="/opt/julia/bin:/opt/hdf5/bin:/opt/kokkos/bin:${PATH}" \
+    LD_LIBRARY_PATH="/opt/hdf5/lib:/opt/kokkos/lib:${LD_LIBRARY_PATH}" \
+    KOKKOS_ROOT="/opt/kokkos" \
+    TYPHOON_KOKKOS_ARCH="${KOKKOS_ARCH}" \
     JULIA_DEPOT_PATH="/depot" \
     JULIA_NUM_THREADS="auto" \
     OMPI_ALLOW_RUN_AS_ROOT="1" \

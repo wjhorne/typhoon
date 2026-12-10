@@ -1702,6 +1702,8 @@ function build_active_moving_step(
     pcg_max_iters::Integer = 0,
     max_planes::Integer = DEFAULT_MAX_PLANES,
     max_vertices::Integer = DEFAULT_MAX_VERTICES,
+    preconditioner::Symbol = :auto,
+    amg_config::AMGConfig = AMGConfig(),
 )
     h_max_cur = length(active.cell_h) > 0 ? Float64(maximum(active.cell_h)) : 1.0
     h_min_cur = length(active.cell_h) > 0 ? Float64(minimum(active.cell_h)) : 1.0
@@ -1727,6 +1729,8 @@ function build_active_moving_step(
         pcg_max_iters = pcg_max_iters,
         max_planes = max_planes,
         max_vertices = max_vertices,
+        preconditioner = preconditioner,
+        amg_config = amg_config,
     )
 end
 

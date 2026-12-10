@@ -112,6 +112,7 @@ function main()
     if launched_under_mpi
         MPI.Initialized() || MPI.Init()
         comm = MPI.COMM_WORLD
+        bind_mpi_gpu_device!(comm)
     end
 
     case = apply_cli_overrides(load_case_toml(cli.case_path), cli)

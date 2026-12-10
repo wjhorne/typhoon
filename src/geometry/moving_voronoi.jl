@@ -813,6 +813,126 @@ end
     end
 end
 
+@kernel function compute_baseline_swept_volumes_compact_kernel!(
+    face_swept_vol,
+    face_dist,
+    lap_weight,
+    bnd_priority,
+    @Const(face_owner),
+    @Const(face_neighbor),
+    @Const(face_tag),
+    @Const(face_area),
+    @Const(face_nx),
+    @Const(face_ny),
+    @Const(face_nz),
+    @Const(face_cx),
+    @Const(face_cy),
+    @Const(face_cz),
+    @Const(face_plane_d),
+    @Const(cell_scale),
+    @Const(max_radius_sq),
+    @Const(gen_x_mid),
+    @Const(gen_y_mid),
+    @Const(gen_z_mid),
+    @Const(disp_x),
+    @Const(disp_y),
+    @Const(disp_z),
+    dt::Float64,
+    sdf_start::AbstractFluidSDF,
+    sdf_mid::AbstractFluidSDF,
+    sdf_end::AbstractFluidSDF,
+    has_ambient_frontier::Bool,
+    amb_vx::Float64,
+    amb_vy::Float64,
+    amb_vz::Float64,
+)
+    f = Int32(@index(Global))
+    @inbounds begin
+        owner = face_owner[f]
+        nbr = face_neighbor[f]
+        tag = face_tag[f]
+        area = face_area[f]
+        nx = face_nx[f]
+        ny = face_ny[f]
+        nz = face_nz[f]
+        cx = face_cx[f]
+        cy = face_cy[f]
+        cz = face_cz[f]
+        d_loc = face_plane_d[f]
+        cscale = max(cell_scale[owner], 1.0e-15)
+
+        if tag == FACE_INTERIOR || tag == FACE_PERIODIC
+            d_f = max(-2.0 * d_loc, 1.0e-12 * cscale)
+            face_dist[f] = d_f
+
+            inv_dt = 1.0 / dt
+            wxi = disp_x[owner] * inv_dt
+            wyi = disp_y[owner] * inv_dt
+            wzi = disp_z[owner] * inv_dt
+
+            wxj = disp_x[nbr] * inv_dt
+            wyj = disp_y[nbr] * inv_dt
+            wzj = disp_z[nbr] * inv_dt
+
+            mx = gen_x_mid[owner] + 0.5 * d_f * nx
+            my = gen_y_mid[owner] + 0.5 * d_f * ny
+            mz = gen_z_mid[owner] + 0.5 * d_f * nz
+
+            wn_trans = 0.5 * ((wxi + wxj) * nx + (wyi + wyj) * ny + (wzi + wzj) * nz)
+            wn_rot = ((wxi - wxj) * (cx - mx) + (wyi - wyj) * (cy - my) + (wzi - wzj) * (cz - mz)) / d_f
+            face_swept_vol[f] = dt * (wn_trans + wn_rot) * area
+            lap_weight[f] = (owner != nbr && area > 0.0) ? (area / d_f) : 0.0
+            bnd_priority[f] = UInt8(0)
+        elseif tag == FACE_SOLID_WALL
+            face_dist[f] = max(-d_loc, 1.0e-12 * cscale)
+            lap_weight[f] = 0.0
+
+            r_cell = sqrt(max(max_radius_sq[owner], 1.0e-30))
+            phi_m, gxm, gym, gzm = eval_sdf(sdf_mid, cx, cy, cz)
+            align = -(nx * gxm + ny * gym + nz * gzm)
+            on_sdf = isfinite(phi_m) && (abs(phi_m) <= 0.75 * r_cell) && (align > 0.5)
+
+            if on_sdf
+                phi_s, _, _, _ = eval_sdf(sdf_start, cx, cy, cz)
+                phi_e, _, _, _ = eval_sdf(sdf_end, cx, cy, cz)
+                dphi = phi_e - phi_s
+                face_swept_vol[f] = dphi * area
+                if abs(dphi) > 1.0e-15 * r_cell
+                    bnd_priority[f] = UInt8(4)
+                elseif point_on_curved_sdf(sdf_mid, cx, cy, cz, nx, ny, nz, r_cell)
+                    bnd_priority[f] = UInt8(3)
+                else
+                    bnd_priority[f] = UInt8(1)
+                end
+            else
+                face_swept_vol[f] = 0.0
+                bnd_priority[f] = UInt8(1)
+            end
+        else
+            face_dist[f] = max(-d_loc, 1.0e-12 * cscale)
+            if has_ambient_frontier
+                d_bis = max(-2.0 * d_loc, 1.0e-12 * cscale)
+                inv_dt = 1.0 / dt
+                wxi = disp_x[owner] * inv_dt
+                wyi = disp_y[owner] * inv_dt
+                wzi = disp_z[owner] * inv_dt
+                mx = gen_x_mid[owner] + 0.5 * d_bis * nx
+                my = gen_y_mid[owner] + 0.5 * d_bis * ny
+                mz = gen_z_mid[owner] + 0.5 * d_bis * nz
+                wn_trans = 0.5 * ((wxi + amb_vx) * nx + (wyi + amb_vy) * ny + (wzi + amb_vz) * nz)
+                wn_rot = ((wxi - amb_vx) * (cx - mx) + (wyi - amb_vy) * (cy - my) + (wzi - amb_vz) * (cz - mz)) / d_bis
+                face_swept_vol[f] = dt * (wn_trans + wn_rot) * area
+                lap_weight[f] = area > 0.0 ? (area / d_bis) : 0.0
+                bnd_priority[f] = UInt8(5)
+            else
+                lap_weight[f] = 0.0
+                face_swept_vol[f] = 0.0
+                bnd_priority[f] = UInt8(2)
+            end
+        end
+    end
+end
+
 @kernel function compute_cell_gcl_rhs_kernel!(
     rhs,
     @Const(vol_start),
@@ -968,6 +1088,8 @@ function reconcile_moving_voronoi_step(
     ambient_velocity::NTuple{3, Float64} = (0.0, 0.0, 0.0),
     pcg_rtol::Float64 = 1.0e-15,
     pcg_max_iters::Integer = 0,
+    preconditioner::Symbol = :auto,
+    amg_config::AMGConfig = AMGConfig(),
 )
     dt > 0.0 || error("dt must be strictly positive.")
     backend = KernelAbstractions.get_backend(graph_mid.face_area)
@@ -1104,9 +1226,26 @@ function reconcile_moving_voronoi_step(
             )
         end
 
+        prec_choice = resolve_preconditioner_choice(preconditioner, n_cells; is_imex = false)
+        amg_prec = if prec_choice == :amg
+            build_amg_hierarchy(
+                graph_mid,
+                lap_weight,
+                diag;
+                n_owned = n_cells,
+                n_total = n_cells,
+                config = amg_config,
+                zero_mean = !use_spd_open,
+            )
+        else
+            nothing
+        end
+
+        apply_lap_eff! = amg_prec !== nothing ? ((y, x) -> apply_amg_matrix!(y, x, amg_prec.levels[1].mat)) : apply_lap!
+
         pcg_res = solve_pcg!(
             psi,
-            apply_lap!,
+            apply_lap_eff!,
             rhs,
             diag,
             pcg_ws;
@@ -1114,7 +1253,13 @@ function reconcile_moving_voronoi_step(
             atol = 1.0e-15 * vol_scale,
             max_iters = max_it,
             zero_mean = !use_spd_open,
+            preconditioner = amg_prec,
+            flexible = (amg_prec !== nothing && amg_config.cycle == :kcycle),
         )
+        if amg_prec !== nothing
+            free_amg_hierarchy!(amg_prec)
+        end
+        free_pcg_workspace!(pcg_ws)
     end
 
     if n_faces > 0
@@ -1177,12 +1322,286 @@ function reconcile_moving_voronoi_step(
 end
 
 """
-    build_moving_voronoi_step(gen_x_start, gen_y_start, gen_z_start, vel_x, vel_y, vel_z, dt, domain; sdf_start=EmptySDF(), sdf_end=sdf_start, sdf_mid=interpolate_sdf(sdf_start, sdf_end, 0.5), wall_margin=0.0, mirror_band=0.0, target_per_cell=4.0, pcg_rtol=1.0e-14, pcg_max_iters=0, max_planes=DEFAULT_MAX_PLANES, max_vertices=DEFAULT_MAX_VERTICES) -> MovingVoronoiStep
+    reconcile_moving_voronoi_step(mesh_mid::CompactVoronoiMesh, vol_start, vol_end, gen_x_start, gen_y_start, gen_z_start, gen_x_mid, gen_y_mid, gen_z_mid, gen_x_end, gen_y_end, gen_z_end, disp_x, disp_y, disp_z, dt; ...) -> MovingVoronoiStep
+
+Compact-memory overload of `reconcile_moving_voronoi_step` operating directly
+on a streamed `CompactVoronoiMesh` without keeping `PolyhedronWorkspace` or
+`PolyhedronMetrics` resident in device memory.
+"""
+function reconcile_moving_voronoi_step(
+    mesh_mid::CompactVoronoiMesh,
+    vol_start::AbstractVector{Float64},
+    vol_end::AbstractVector{Float64},
+    gen_x_start::AbstractVector{Float64},
+    gen_y_start::AbstractVector{Float64},
+    gen_z_start::AbstractVector{Float64},
+    gen_x_mid::AbstractVector{Float64},
+    gen_y_mid::AbstractVector{Float64},
+    gen_z_mid::AbstractVector{Float64},
+    gen_x_end::AbstractVector{Float64},
+    gen_y_end::AbstractVector{Float64},
+    gen_z_end::AbstractVector{Float64},
+    disp_x::AbstractVector{Float64},
+    disp_y::AbstractVector{Float64},
+    disp_z::AbstractVector{Float64},
+    dt::Float64;
+    graph_start::Union{Nothing, FaceGraph} = nothing,
+    graph_end::Union{Nothing, FaceGraph} = nothing,
+    sdf_start::AbstractFluidSDF = EmptySDF(),
+    sdf_mid::AbstractFluidSDF = sdf_start,
+    sdf_end::AbstractFluidSDF = sdf_start,
+    has_ambient_frontier::Bool = false,
+    ambient_velocity::NTuple{3, Float64} = (0.0, 0.0, 0.0),
+    pcg_rtol::Float64 = 1.0e-15,
+    pcg_max_iters::Integer = 0,
+    preconditioner::Symbol = :auto,
+    amg_config::AMGConfig = AMGConfig(),
+)
+    dt > 0.0 || error("dt must be strictly positive.")
+    graph_mid = mesh_mid.graph
+    backend = KernelAbstractions.get_backend(graph_mid.face_area)
+    n_cells = Int(graph_mid.n_cells)
+    n_faces = Int(graph_mid.n_faces)
+
+    face_swept_vol = zeros_device(backend, Float64, n_faces)
+    face_wn = zeros_device(backend, Float64, n_faces)
+    face_dist = zeros_device(backend, Float64, n_faces)
+    lap_weight = zeros_device(backend, Float64, n_faces)
+    bnd_priority = allocate_device(backend, UInt8, n_faces)
+
+    if n_faces > 0
+        compute_baseline_swept_volumes_compact_kernel!(backend)(
+            face_swept_vol,
+            face_dist,
+            lap_weight,
+            bnd_priority,
+            graph_mid.face_owner,
+            graph_mid.face_neighbor,
+            graph_mid.face_tag,
+            graph_mid.face_area,
+            graph_mid.face_nx,
+            graph_mid.face_ny,
+            graph_mid.face_nz,
+            graph_mid.face_cx,
+            graph_mid.face_cy,
+            graph_mid.face_cz,
+            mesh_mid.face_plane_d,
+            mesh_mid.cell_scale,
+            mesh_mid.max_radius_sq,
+            gen_x_mid,
+            gen_y_mid,
+            gen_z_mid,
+            disp_x,
+            disp_y,
+            disp_z,
+            dt,
+            sdf_start,
+            sdf_mid,
+            sdf_end,
+            has_ambient_frontier,
+            ambient_velocity[1],
+            ambient_velocity[2],
+            ambient_velocity[3];
+            ndrange = n_faces,
+        )
+    end
+
+    rhs = zeros_device(backend, Float64, n_cells)
+    if n_cells > 0
+        compute_cell_gcl_rhs_kernel!(backend)(
+            rhs,
+            vol_start,
+            vol_end,
+            graph_mid.cell_face_offsets,
+            graph_mid.cell_face_ids,
+            graph_mid.cell_face_sign,
+            face_swept_vol;
+            ndrange = n_cells,
+        )
+    end
+
+    use_spd_open = has_ambient_frontier && (graph_mid.n_open_faces > Int32(0))
+
+    boundary_vol_correction = 0.0
+    if !use_spd_open && n_cells > 0 && n_faces > 0
+        global_err = Float64(sum(rhs))
+        max_prio = maximum(bnd_priority)
+        if max_prio > UInt8(0) && abs(global_err) > 0.0
+            masked_area = allocate_device(backend, Float64, n_faces)
+            mask_priority_area_kernel!(backend)(
+                masked_area,
+                graph_mid.face_area,
+                bnd_priority,
+                max_prio;
+                ndrange = n_faces,
+            )
+            adj_area = Float64(sum(masked_area))
+            free_device_array!(masked_area)
+            if adj_area > 0.0
+                shift_per_area = global_err / adj_area
+                adjust_boundary_swept_vol_kernel!(backend)(
+                    face_swept_vol,
+                    graph_mid.face_area,
+                    bnd_priority,
+                    max_prio,
+                    shift_per_area;
+                    ndrange = n_faces,
+                )
+                boundary_vol_correction = global_err
+                compute_cell_gcl_rhs_kernel!(backend)(
+                    rhs,
+                    vol_start,
+                    vol_end,
+                    graph_mid.cell_face_offsets,
+                    graph_mid.cell_face_ids,
+                    graph_mid.cell_face_sign,
+                    face_swept_vol;
+                    ndrange = n_cells,
+                )
+            end
+        end
+    end
+    free_device_array!(bnd_priority)
+
+    diag = zeros_device(backend, Float64, n_cells)
+    psi = zeros_device(backend, Float64, n_cells)
+    pcg_res = PCGResult(true, Int32(0), 0.0, 0.0, 0.0)
+
+    if n_cells > 0
+        build_laplacian_diag_kernel!(backend)(
+            diag,
+            graph_mid.cell_face_offsets,
+            graph_mid.cell_face_ids,
+            lap_weight;
+            ndrange = n_cells,
+        )
+
+        vol_scale = max(Float64(maximum(vol_start)), Float64(maximum(vol_end)), 1.0e-30)
+        max_it = pcg_max_iters > 0 ? Int(pcg_max_iters) : max(500, 4 * n_cells)
+        pcg_ws = PCGWorkspace(backend, n_cells)
+
+        apply_lap! = (y, x) -> begin
+            apply_graph_laplacian_kernel!(backend)(
+                y,
+                x,
+                graph_mid.cell_face_offsets,
+                graph_mid.cell_face_ids,
+                graph_mid.cell_face_sign,
+                graph_mid.face_owner,
+                graph_mid.face_neighbor,
+                lap_weight;
+                ndrange = n_cells,
+            )
+        end
+
+        prec_choice = resolve_preconditioner_choice(preconditioner, n_cells; is_imex = false)
+        amg_prec = if prec_choice == :amg
+            build_amg_hierarchy(
+                graph_mid,
+                lap_weight,
+                diag;
+                n_owned = n_cells,
+                n_total = n_cells,
+                config = amg_config,
+                zero_mean = !use_spd_open,
+            )
+        else
+            nothing
+        end
+
+        apply_lap_eff! = amg_prec !== nothing ? ((y, x) -> apply_amg_matrix!(y, x, amg_prec.levels[1].mat)) : apply_lap!
+
+        pcg_res = solve_pcg!(
+            psi,
+            apply_lap_eff!,
+            rhs,
+            diag,
+            pcg_ws;
+            rtol = pcg_rtol,
+            atol = 1.0e-15 * vol_scale,
+            max_iters = max_it,
+            zero_mean = !use_spd_open,
+            preconditioner = amg_prec,
+            flexible = (amg_prec !== nothing && amg_config.cycle == :kcycle),
+        )
+        if amg_prec !== nothing
+            free_amg_hierarchy!(amg_prec)
+        end
+        free_pcg_workspace!(pcg_ws)
+    end
+    free_device_array!(rhs)
+    free_device_array!(diag)
+
+    if n_faces > 0
+        apply_potential_correction_kernel!(backend)(
+            face_swept_vol,
+            face_wn,
+            psi,
+            graph_mid.face_owner,
+            graph_mid.face_neighbor,
+            graph_mid.face_area,
+            lap_weight,
+            dt;
+            ndrange = n_faces,
+        )
+    end
+    free_device_array!(psi)
+    free_device_array!(lap_weight)
+
+    topo_stats = if graph_start !== nothing && graph_end !== nothing
+        classify_face_topology(graph_start, graph_mid, graph_end)
+    else
+        FaceTopologyStats(
+            Int32(0),
+            graph_mid.n_faces,
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            Int32(0),
+            Int32(0),
+        )
+    end
+
+    return MovingVoronoiStep{typeof(graph_mid), typeof(face_swept_vol)}(
+        dt,
+        gen_x_start,
+        gen_y_start,
+        gen_z_start,
+        gen_x_mid,
+        gen_y_mid,
+        gen_z_mid,
+        gen_x_end,
+        gen_y_end,
+        gen_z_end,
+        disp_x,
+        disp_y,
+        disp_z,
+        vol_start,
+        copy(mesh_mid.volume),
+        vol_end,
+        copy(mesh_mid.centroid_x),
+        copy(mesh_mid.centroid_y),
+        copy(mesh_mid.centroid_z),
+        graph_mid,
+        face_swept_vol,
+        face_wn,
+        face_dist,
+        boundary_vol_correction,
+        pcg_res,
+        topo_stats,
+    )
+end
+
+"""
+    build_moving_voronoi_step(gen_x_start, gen_y_start, gen_z_start, vel_x, vel_y, vel_z, dt, domain; sdf_start=EmptySDF(), sdf_end=sdf_start, sdf_mid=interpolate_sdf(sdf_start, sdf_end, 0.5), wall_margin=0.0, mirror_band=0.0, target_per_cell=4.0, pcg_rtol=1.0e-15, pcg_max_iters=0, max_planes=DEFAULT_MAX_PLANES, max_vertices=DEFAULT_MAX_VERTICES, chunk_size=DEFAULT_VORONOI_CHUNK_SIZE, vol_start_cached=nothing, graph_start_cached=nothing, compute_topology_stats=true) -> MovingVoronoiStep
 
 Execute a complete on-device moving 3D Voronoi time step `t^n -> t^{n+1}`:
-advance generators with periodic/SDF safety, construct start, midpoint, and end
-tessellations, classify persistent vs flipped faces, and reconcile exact
-skew-symmetric swept volumes satisfying the 3D discrete GCL to `< 1e-13`.
+advance generators with periodic/SDF safety, stream chunked start (unless
+reused via `vol_start_cached`), midpoint, and end tessellations through a
+compact scratchpad, optionally classify persistent vs flipped faces, and
+reconcile exact skew-symmetric swept volumes satisfying the 3D discrete GCL to
+`< 1e-13`.
 """
 function build_moving_voronoi_step(
     gen_x_start::AbstractVector{Float64},
@@ -1208,6 +1627,14 @@ function build_moving_voronoi_step(
     pcg_max_iters::Integer = 0,
     max_planes::Integer = DEFAULT_MAX_PLANES,
     max_vertices::Integer = DEFAULT_MAX_VERTICES,
+    chunk_size::Integer = DEFAULT_VORONOI_CHUNK_SIZE,
+    vol_start_cached::Union{Nothing, AbstractVector{Float64}} = nothing,
+    graph_start_cached::Union{Nothing, FaceGraph} = nothing,
+    compute_topology_stats::Bool = true,
+    spatial_index::Symbol = :auto,
+    clipper_backend::Symbol = :auto,
+    preconditioner::Symbol = :auto,
+    amg_config::AMGConfig = AMGConfig(),
 )
     backend = KernelAbstractions.get_backend(gen_x_start)
     n_cells = length(gen_x_start)
@@ -1258,34 +1685,37 @@ function build_moving_voronoi_step(
         amb_x_end, amb_y_end, amb_z_end = ambient_x, ambient_y, ambient_z
     end
 
-    ws = PolyhedronWorkspace(backend, n_cells; max_planes = max_planes, max_vertices = max_vertices)
-    metrics = PolyhedronMetrics(backend, n_cells; max_planes = max_planes)
-    status = zeros_device(backend, Int32, n_cells)
+    reuse_start = (vol_start_cached !== nothing) && (!compute_topology_stats || graph_start_cached !== nothing)
+    if reuse_start
+        vol_start = copy(vol_start_cached)
+        graph_start = compute_topology_stats ? graph_start_cached : nothing
+    else
+        mesh_start = build_voronoi_compact(
+            backend,
+            gen_x_start,
+            gen_y_start,
+            gen_z_start,
+            domain;
+            sdf = sdf_start,
+            mirror_band = mirror_band,
+            target_per_cell = target_per_cell,
+            ambient_x = ambient_x,
+            ambient_y = ambient_y,
+            ambient_z = ambient_z,
+            init_radius = init_radius,
+            max_planes = max_planes,
+            max_vertices = max_vertices,
+            chunk_size = chunk_size,
+            extract_graph = compute_topology_stats,
+            spatial_index = spatial_index,
+            clipper_backend = clipper_backend,
+        )
+        vol_start = mesh_start.volume
+        graph_start = compute_topology_stats ? mesh_start.graph : nothing
+    end
 
-    build_voronoi_cells!(
-        ws,
-        metrics,
-        status,
-        gen_x_start,
-        gen_y_start,
-        gen_z_start,
-        domain;
-        sdf = sdf_start,
-        mirror_band = mirror_band,
-        target_per_cell = target_per_cell,
-        ambient_x = ambient_x,
-        ambient_y = ambient_y,
-        ambient_z = ambient_z,
-        init_radius = init_radius,
-    )
-    Int(maximum(abs.(status))) == 0 || error("Start Voronoi construction reported non-zero status code.")
-    vol_start = copy(metrics.volume)
-    graph_start = extract_face_graph(ws, metrics)
-
-    build_voronoi_cells!(
-        ws,
-        metrics,
-        status,
+    mesh_end = build_voronoi_compact(
+        backend,
         gen_x_end,
         gen_y_end,
         gen_z_end,
@@ -1297,15 +1727,18 @@ function build_moving_voronoi_step(
         ambient_y = amb_y_end,
         ambient_z = amb_z_end,
         init_radius = init_radius,
+        max_planes = max_planes,
+        max_vertices = max_vertices,
+        chunk_size = chunk_size,
+        extract_graph = compute_topology_stats,
+        spatial_index = spatial_index,
+        clipper_backend = clipper_backend,
     )
-    Int(maximum(abs.(status))) == 0 || error("End Voronoi construction reported non-zero status code.")
-    vol_end = copy(metrics.volume)
-    graph_end = extract_face_graph(ws, metrics)
+    vol_end = mesh_end.volume
+    graph_end = compute_topology_stats ? mesh_end.graph : nothing
 
-    build_voronoi_cells!(
-        ws,
-        metrics,
-        status,
+    mesh_mid = build_voronoi_compact(
+        backend,
         gen_x_mid,
         gen_y_mid,
         gen_z_mid,
@@ -1317,14 +1750,16 @@ function build_moving_voronoi_step(
         ambient_y = amb_y_mid,
         ambient_z = amb_z_mid,
         init_radius = init_radius,
+        max_planes = max_planes,
+        max_vertices = max_vertices,
+        chunk_size = chunk_size,
+        extract_graph = true,
+        spatial_index = spatial_index,
+        clipper_backend = clipper_backend,
     )
-    Int(maximum(abs.(status))) == 0 || error("Midpoint Voronoi construction reported non-zero status code.")
-    graph_mid = extract_face_graph(ws, metrics)
 
     return reconcile_moving_voronoi_step(
-        ws,
-        metrics,
-        graph_mid,
+        mesh_mid,
         vol_start,
         vol_end,
         copy(gen_x_start),
@@ -1349,6 +1784,8 @@ function build_moving_voronoi_step(
         ambient_velocity = ambient_velocity,
         pcg_rtol = pcg_rtol,
         pcg_max_iters = pcg_max_iters,
+        preconditioner = preconditioner,
+        amg_config = amg_config,
     )
 end
 

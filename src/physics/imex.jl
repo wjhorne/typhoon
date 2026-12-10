@@ -44,6 +44,8 @@ struct IMEXConfig{
     pcg_max_iters::Int32
     cfl_conv::Float64
     cfl_exp::Float64
+    preconditioner::Symbol
+    amg_config::AMGConfig
 end
 
 function IMEXConfig(
@@ -60,6 +62,8 @@ function IMEXConfig(
     pcg_max_iters::Integer = 500,
     cfl_conv::Float64 = 0.4,
     cfl_exp::Float64 = 0.4,
+    preconditioner::Symbol = :auto,
+    amg_config::AMGConfig = AMGConfig(),
 )
     cfl_stiff_hi > cfl_stiff_lo || error("IMEXConfig requires cfl_stiff_hi > cfl_stiff_lo.")
     sigma_p_hi > sigma_p_lo || error("IMEXConfig requires sigma_p_hi > sigma_p_lo.")
@@ -69,6 +73,8 @@ function IMEXConfig(
     pcg_max_iters > 0 || error("IMEXConfig requires pcg_max_iters > 0.")
     cfl_conv > 0.0 || error("IMEXConfig requires cfl_conv > 0.0.")
     cfl_exp > 0.0 || error("IMEXConfig requires cfl_exp > 0.0.")
+    preconditioner in (:auto, :amg, :jacobi) ||
+        error("IMEXConfig requires preconditioner in (:auto, :amg, :jacobi).")
     return IMEXConfig(
         fv,
         cfl_stiff_lo,
@@ -83,6 +89,8 @@ function IMEXConfig(
         Int32(pcg_max_iters),
         cfl_conv,
         cfl_exp,
+        preconditioner,
+        amg_config,
     )
 end
 
@@ -1277,10 +1285,41 @@ function solve_imex_stage_b!(
     apply_A! = (y, v) -> apply_helmholtz_operator!(y, v, ws, graph)
     b_lin_norm = sqrt(max(0.0, Float64(dot(ws.b_lin, ws.b_lin))))
 
+    theta_v = view(ws.theta, 1:n_faces)
+    mask_v = view(ws.face_active_mask, 1:n_faces)
+    psi_v = view(ws.psi_shock, 1:n_faces)
+    cfl_v = view(ws.face_cfl_a, 1:n_faces)
+
+    max_theta = n_faces > 0 ? Float64(maximum(theta_v)) : 0.0
+    max_cfl_a = n_faces > 0 ? Float64(maximum(cfl_v)) : 0.0
+
+    prec_choice = resolve_preconditioner_choice(
+        config.preconditioner,
+        n_cells;
+        is_imex = true,
+        max_theta = max_theta,
+        max_cfl_a = max_cfl_a,
+    )
+    amg_prec = if prec_choice == :amg && b_lin_norm > config.pcg_atol
+        build_amg_hierarchy(
+            graph,
+            ws.face_weight,
+            ws.helmholtz_diag;
+            n_owned = n_cells,
+            n_total = n_cells,
+            config = config.amg_config,
+            zero_mean = false,
+        )
+    else
+        nothing
+    end
+    use_flex = (amg_prec !== nothing) && (config.amg_config.cycle == :kcycle)
+    apply_A_eff! = amg_prec !== nothing ? ((y, v) -> apply_amg_matrix!(y, v, amg_prec.levels[1].mat)) : apply_A!
+
     copyto!(ws.rhs_total, ws.b_lin)
     pcg_res = solve_pcg!(
         ws.delta_p,
-        apply_A!,
+        apply_A_eff!,
         ws.rhs_total,
         ws.helmholtz_diag,
         ws.pcg_ws;
@@ -1289,6 +1328,8 @@ function solve_imex_stage_b!(
         max_iters = config.pcg_max_iters,
         zero_mean = false,
         warm_start = false,
+        preconditioner = amg_prec,
+        flexible = use_flex,
     )
     total_iters = pcg_res.iterations
 
@@ -1386,7 +1427,7 @@ function solve_imex_stage_b!(
         )
         pcg_res = solve_pcg!(
             ws.delta_p,
-            apply_A!,
+            apply_A_eff!,
             ws.rhs_total,
             ws.helmholtz_diag,
             ws.pcg_ws;
@@ -1395,22 +1436,21 @@ function solve_imex_stage_b!(
             max_iters = config.pcg_max_iters,
             zero_mean = false,
             warm_start = true,
+            preconditioner = amg_prec,
+            flexible = use_flex,
         )
         total_iters += pcg_res.iterations
         apply_stage_b!()
     end
 
-    synchronize_backend(backend)
-    theta_v = view(ws.theta, 1:n_faces)
-    mask_v = view(ws.face_active_mask, 1:n_faces)
-    psi_v = view(ws.psi_shock, 1:n_faces)
-    cfl_v = view(ws.face_cfl_a, 1:n_faces)
+    if amg_prec !== nothing
+        free_amg_hierarchy!(amg_prec)
+    end
 
-    max_theta = n_faces > 0 ? Float64(maximum(theta_v)) : 0.0
+    synchronize_backend(backend)
     n_active = n_faces > 0 ? Float64(sum(mask_v)) : 0.0
     mean_theta = n_active > 0.0 ? (Float64(sum(theta_v)) / n_active) : 0.0
     max_psi = n_faces > 0 ? Float64(maximum(psi_v)) : 0.0
-    max_cfl_a = n_faces > 0 ? Float64(maximum(cfl_v)) : 0.0
     dp_max = Float64(maximum(abs.(ws.delta_p)))
 
     return IMEXStepResult(

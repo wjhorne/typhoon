@@ -34,3 +34,7 @@ JuliaLocalPreferences.toml
 # Generated simulation outputs and large VTKHDF mesh/field dumps
 *.vtkhdf
 outputs/
+docs/media/
+
+# Compiled C++/Kokkos shim build directory
+ext/kokkos_clipper/build/

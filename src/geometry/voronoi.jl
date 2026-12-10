@@ -457,12 +457,15 @@ end
     end
 end
 
+const DEFAULT_VORONOI_CHUNK_SIZE = Int32(131072)
+
 @inline function clip_voronoi_ring_pass!(
     plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
     vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
     all_x, all_y, all_z,
     sorted_indices, bucket_start, bucket_end,
-    cell_idx::Int32,
+    local_idx::Int32,
+    global_cell_idx::Int32,
     xi::Float64, yi::Float64, zi::Float64,
     gx::Int32, gy::Int32, gz::Int32,
     gxmin::Float64, gymin::Float64, gzmin::Float64,
@@ -542,7 +545,7 @@ end
 
                     for s in b_start:b_end
                         k = sorted_indices[s]
-                        if is_zero_shift && k == cell_idx
+                        if is_zero_shift && k == global_cell_idx
                             continue
                         end
                         if site_filter != Int32(0)
@@ -585,12 +588,12 @@ end
                         code = clip_cell_halfspace!(
                             plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
                             vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
-                            cell_idx, cnx, cny, cnz, cd, nbr_id, ftag, max_planes, max_vertices,
+                            local_idx, cnx, cny, cnz, cd, nbr_id, ftag, max_planes, max_vertices,
                         )
-                        if code != Int32(0) || is_empty[cell_idx]
+                        if code != Int32(0) || is_empty[local_idx]
                             return (code, rmax_sq)
                         end
-                        rmax_sq = cell_max_radius_sq(vert_x, vert_y, vert_z, n_vertices, is_empty, cell_idx)
+                        rmax_sq = cell_max_radius_sq(vert_x, vert_y, vert_z, n_vertices, is_empty, local_idx)
                     end
                 end
             end
@@ -643,19 +646,21 @@ end
     sdf::AbstractFluidSDF,
     max_planes::Int32,
     max_vertices::Int32,
+    cell_offset::Int32,
 )
-    cell_idx = Int32(@index(Global))
+    local_idx = Int32(@index(Global))
     @inbounds begin
-        xi = all_x[cell_idx]
-        yi = all_y[cell_idx]
-        zi = all_z[cell_idx]
+        global_cell_idx = local_idx + cell_offset
+        xi = all_x[global_cell_idx]
+        yi = all_y[global_cell_idx]
+        zi = all_z[global_cell_idx]
 
         if !point_inside_domain_and_sdf(domain, sdf, xi, yi, zi)
-            is_empty[cell_idx] = true
-            n_planes[cell_idx] = Int32(0)
-            n_vertices[cell_idx] = Int32(0)
-            cell_scale[cell_idx] = 1.0
-            status_codes[cell_idx] = Int32(0)
+            is_empty[local_idx] = true
+            n_planes[local_idx] = Int32(0)
+            n_vertices[local_idx] = Int32(0)
+            cell_scale[local_idx] = 1.0
+            status_codes[local_idx] = Int32(0)
             return
         end
 
@@ -675,14 +680,14 @@ end
         lo_z = ub_z ? -init_radius : (domain.periodic_z ? -0.5 * lz : (domain.zmin - zi))
         hi_z = ub_z ?  init_radius : (domain.periodic_z ?  0.5 * lz : (domain.zmax - zi))
 
-        nbr_x = domain.periodic_x ? cell_idx : Int32(0)
-        nbr_y = domain.periodic_y ? cell_idx : Int32(0)
-        nbr_z = domain.periodic_z ? cell_idx : Int32(0)
+        nbr_x = domain.periodic_x ? global_cell_idx : Int32(0)
+        nbr_y = domain.periodic_y ? global_cell_idx : Int32(0)
+        nbr_z = domain.periodic_z ? global_cell_idx : Int32(0)
 
         init_box_bounds_cell!(
             plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
             vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
-            cell_idx,
+            local_idx,
             lo_x, hi_x, lo_y, hi_y, lo_z, hi_z,
             domain.tag_xmin, domain.tag_xmax,
             domain.tag_ymin, domain.tag_ymax,
@@ -693,30 +698,30 @@ end
         code = clip_extra_portals_cell!(
             plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
             vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
-            cell_idx, xi, yi, zi, domain.extra_portals, max_planes, max_vertices,
+            local_idx, xi, yi, zi, domain.extra_portals, max_planes, max_vertices,
         )
         if code == Int32(0)
             code = clip_planar_sdf_cell!(
                 plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
                 vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
-                cell_idx, xi, yi, zi, sdf, max_planes, max_vertices,
+                local_idx, xi, yi, zi, sdf, max_planes, max_vertices,
             )
         end
 
-        if code == Int32(0) && !is_empty[cell_idx] && mirror_band > 0.0
+        if code == Int32(0) && !is_empty[local_idx] && mirror_band > 0.0
             code = clip_self_curved_sdf_cell!(
                 plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
                 vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
-                cell_idx, xi, yi, zi, sdf, sdf, mirror_band, max_planes, max_vertices,
+                local_idx, xi, yi, zi, sdf, sdf, mirror_band, max_planes, max_vertices,
             )
         end
 
-        if code != Int32(0) || is_empty[cell_idx]
-            status_codes[cell_idx] = code
+        if code != Int32(0) || is_empty[local_idx]
+            status_codes[local_idx] = code
             return
         end
 
-        rmax_sq = cell_max_radius_sq(vert_x, vert_y, vert_z, n_vertices, is_empty, cell_idx)
+        rmax_sq = cell_max_radius_sq(vert_x, vert_y, vert_z, n_vertices, is_empty, local_idx)
 
         gx = grid_bucket_coord(xi, gxmin, ginv_dx, gnx, domain.periodic_x)
         gy = grid_bucket_coord(yi, gymin, ginv_dy, gny, domain.periodic_y)
@@ -755,13 +760,13 @@ end
                     plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
                     vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
                     all_x, all_y, all_z, sorted_indices, bucket_start, bucket_end,
-                    cell_idx, xi, yi, zi, gx, gy, gz, gxmin, gymin, gzmin, gdx, gdy, gdz,
+                    local_idx, global_cell_idx, xi, yi, zi, gx, gy, gz, gxmin, gymin, gzmin, gdx, gdy, gdz,
                     gnx, gny, gnz, lx, ly, lz, domain, n_fluid, n_fluid_and_wall,
                     ring, da_min_x, da_max_x, da_min_y, da_max_y, da_min_z, da_max_z,
                     rmax_sq, Int32(1), max_planes, max_vertices,
                 )
-                if code != Int32(0) || is_empty[cell_idx]
-                    status_codes[cell_idx] = code
+                if code != Int32(0) || is_empty[local_idx]
+                    status_codes[local_idx] = code
                     return
                 end
             end
@@ -780,13 +785,13 @@ end
                     plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
                     vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
                     all_x, all_y, all_z, sorted_indices, bucket_start, bucket_end,
-                    cell_idx, xi, yi, zi, gx, gy, gz, gxmin, gymin, gzmin, gdx, gdy, gdz,
+                    local_idx, global_cell_idx, xi, yi, zi, gx, gy, gz, gxmin, gymin, gzmin, gdx, gdy, gdz,
                     gnx, gny, gnz, lx, ly, lz, domain, n_fluid, n_fluid_and_wall,
                     ring, da_min_x, da_max_x, da_min_y, da_max_y, da_min_z, da_max_z,
                     rmax_sq, Int32(2), max_planes, max_vertices,
                 )
-                if code != Int32(0) || is_empty[cell_idx]
-                    status_codes[cell_idx] = code
+                if code != Int32(0) || is_empty[local_idx]
+                    status_codes[local_idx] = code
                     return
                 end
             end
@@ -803,13 +808,13 @@ end
                     plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
                     vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
                     all_x, all_y, all_z, sorted_indices, bucket_start, bucket_end,
-                    cell_idx, xi, yi, zi, gx, gy, gz, gxmin, gymin, gzmin, gdx, gdy, gdz,
+                    local_idx, global_cell_idx, xi, yi, zi, gx, gy, gz, gxmin, gymin, gzmin, gdx, gdy, gdz,
                     gnx, gny, gnz, lx, ly, lz, domain, n_fluid, n_fluid_and_wall,
                     ring, da_min_x, da_max_x, da_min_y, da_max_y, da_min_z, da_max_z,
                     rmax_sq, Int32(1), max_planes, max_vertices,
                 )
-                if code != Int32(0) || is_empty[cell_idx]
-                    status_codes[cell_idx] = code
+                if code != Int32(0) || is_empty[local_idx]
+                    status_codes[local_idx] = code
                     return
                 end
                 if ring_min_d * ring_min_d > 4.0 * rmax_sq * (1.0 + 1.0e-12)
@@ -819,13 +824,13 @@ end
                     plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
                     vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
                     all_x, all_y, all_z, sorted_indices, bucket_start, bucket_end,
-                    cell_idx, xi, yi, zi, gx, gy, gz, gxmin, gymin, gzmin, gdx, gdy, gdz,
+                    local_idx, global_cell_idx, xi, yi, zi, gx, gy, gz, gxmin, gymin, gzmin, gdx, gdy, gdz,
                     gnx, gny, gnz, lx, ly, lz, domain, n_fluid, n_fluid_and_wall,
                     ring, da_min_x, da_max_x, da_min_y, da_max_y, da_min_z, da_max_z,
                     rmax_sq, Int32(2), max_planes, max_vertices,
                 )
-                if code != Int32(0) || is_empty[cell_idx]
-                    status_codes[cell_idx] = code
+                if code != Int32(0) || is_empty[local_idx]
+                    status_codes[local_idx] = code
                     return
                 end
             end
@@ -844,45 +849,45 @@ end
                     plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
                     vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
                     all_x, all_y, all_z, sorted_indices, bucket_start, bucket_end,
-                    cell_idx, xi, yi, zi, gx, gy, gz, gxmin, gymin, gzmin, gdx, gdy, gdz,
+                    local_idx, global_cell_idx, xi, yi, zi, gx, gy, gz, gxmin, gymin, gzmin, gdx, gdy, gdz,
                     gnx, gny, gnz, lx, ly, lz, domain, n_fluid, n_fluid_and_wall,
                     ring, da_min_x, da_max_x, da_min_y, da_max_y, da_min_z, da_max_z,
                     rmax_sq, Int32(0), max_planes, max_vertices,
                 )
-                if code != Int32(0) || is_empty[cell_idx]
-                    status_codes[cell_idx] = code
+                if code != Int32(0) || is_empty[local_idx]
+                    status_codes[local_idx] = code
                     return
                 end
             end
         end
 
-        if !is_empty[cell_idx]
-            cell_scale[cell_idx] = max(sqrt(rmax_sq), 1.0e-12 * domain_scale)
+        if !is_empty[local_idx]
+            cell_scale[local_idx] = max(sqrt(rmax_sq), 1.0e-12 * domain_scale)
         end
-        status_codes[cell_idx] = Int32(0)
+        status_codes[local_idx] = Int32(0)
+    end
+end
+
+@inline function resolve_voronoi_spatial_index(spatial_index::Symbol)
+    if spatial_index === :auto || spatial_index === :lbvh
+        return :lbvh
+    elseif spatial_index === :grid
+        return :grid
+    else
+        error("Unsupported spatial_index=$(repr(spatial_index)). Expected :auto, :lbvh, or :grid.")
     end
 end
 
 """
-    build_voronoi_cells!(ws, metrics, status_codes, gen_x, gen_y, gen_z, domain; sdf=EmptySDF(), mirror_band=0.0, target_per_cell=4.0, ambient_x=nothing, ambient_y=nothing, ambient_z=nothing, init_radius=0.0)
+    prepare_voronoi_sites_and_index(backend, gen_x, gen_y, gen_z, domain; sdf=EmptySDF(), mirror_band=0.0, target_per_cell=4.0, ambient_x=nothing, ambient_y=nothing, ambient_z=nothing, init_radius=0.0, spatial_index=:auto) -> NamedTuple
 
-Construct the exact 3D clipped Voronoi tessellation for fluid generators
-`(gen_x, gen_y, gen_z)` inside `domain` (`DomainBounds` or `UnboundedDomain`)
-and composite fluid `sdf` on-device, populating `ws` and computing exact
-cell/face metrics into `metrics`.
-
-Planar SDF components and non-periodic domain portals are clipped analytically
-as shared global half-spaces. Curved SDF components generate mirror-ghost
-generators across the local tangent plane (`FACE_SOLID_WALL`), and optional
-virtual ambient sites `(ambient_x, ambient_y, ambient_z)` clip open frontier
-directions (`FACE_OPEN`) as part of the same global site set so exact interior
-face reciprocity (`A_ij == A_ji`, `n_ij == -n_ji`, `c_ij == c_ji`) and
-watertightness hold to machine precision with zero outer bounding box.
+Assemble the combined fluid + curved-wall mirror-ghost + virtual-ambient site
+arrays and build the selected on-device spatial search index (`MortonLBVH` for
+`:auto`/`:lbvh`, or uniform `SpatialGrid` for `:grid`) so both single-pass and
+chunked Voronoi construction share identical site ordering and indexing.
 """
-function build_voronoi_cells!(
-    ws::PolyhedronWorkspace{MaxP, MaxV},
-    metrics::PolyhedronMetrics,
-    status_codes::AbstractVector{Int32},
+function prepare_voronoi_sites_and_index(
+    backend,
     gen_x::AbstractVector{Float64},
     gen_y::AbstractVector{Float64},
     gen_z::AbstractVector{Float64},
@@ -894,17 +899,11 @@ function build_voronoi_cells!(
     ambient_y::Union{Nothing, AbstractVector{Float64}} = nothing,
     ambient_z::Union{Nothing, AbstractVector{Float64}} = nothing,
     init_radius::Float64 = 0.0,
-) where {MaxP, MaxV}
-    backend = KernelAbstractions.get_backend(ws.plane_nx)
-    n_build = Int(ws.n_cells)
+    spatial_index::Symbol = :auto,
+)
     n_fluid = length(gen_x)
-    n_build <= n_fluid || error("workspace n_cells ($n_build) cannot exceed length(gen_x) ($n_fluid).")
     length(gen_y) == n_fluid || error("gen_y length must match gen_x length.")
     length(gen_z) == n_fluid || error("gen_z length must match gen_x length.")
-
-    if n_build == 0 || n_fluid == 0
-        return nothing
-    end
 
     n_amb = ambient_x === nothing ? 0 : length(ambient_x)
     if n_amb > 0
@@ -938,7 +937,8 @@ function build_voronoi_cells!(
     n_fluid_and_wall = n_fluid + n_ghosts
     n_total = n_fluid_and_wall + n_amb
 
-    if n_ghosts > 0 || n_amb > 0
+    owned_all_sites = (n_ghosts > 0 || n_amb > 0)
+    if owned_all_sites
         all_x = allocate_device(backend, Float64, n_total)
         all_y = allocate_device(backend, Float64, n_total)
         all_z = allocate_device(backend, Float64, n_total)
@@ -958,6 +958,8 @@ function build_voronoi_cells!(
                 band;
                 ndrange = n_fluid,
             )
+            free_device_array!(ghost_counts)
+            free_device_array!(ghost_ends)
         else
             copy_sites_offset_kernel!(backend)(
                 all_x,
@@ -988,7 +990,16 @@ function build_voronoi_cells!(
         all_z = gen_z
     end
 
-    grid = build_spatial_grid(backend, all_x, all_y, all_z, domain; target_per_cell = target_per_cell)
+    idx_mode = resolve_voronoi_spatial_index(spatial_index)
+    search_index = if idx_mode === :lbvh
+        build_morton_lbvh(
+            backend, all_x, all_y, all_z, domain;
+            n_fluid = n_fluid,
+            n_fluid_and_wall = n_fluid_and_wall,
+        )
+    else
+        build_spatial_grid(backend, all_x, all_y, all_z, domain; target_per_cell = target_per_cell)
+    end
 
     r_init = if init_radius > 0.0
         init_radius
@@ -998,6 +1009,90 @@ function build_voronoi_cells!(
         1.0
     end
 
+    return (
+        all_x = all_x,
+        all_y = all_y,
+        all_z = all_z,
+        owned_all_sites = owned_all_sites,
+        index = search_index,
+        n_fluid = Int32(n_fluid),
+        n_fluid_and_wall = Int32(n_fluid_and_wall),
+        r_init = r_init,
+        band = band,
+    )
+end
+
+"""
+    prepare_voronoi_sites_and_grid(backend, gen_x, gen_y, gen_z, domain; sdf=EmptySDF(), mirror_band=0.0, target_per_cell=4.0, ambient_x=nothing, ambient_y=nothing, ambient_z=nothing, init_radius=0.0) -> NamedTuple
+
+Assemble the combined site arrays and build the uniform on-device `SpatialGrid`.
+"""
+function prepare_voronoi_sites_and_grid(
+    backend,
+    gen_x::AbstractVector{Float64},
+    gen_y::AbstractVector{Float64},
+    gen_z::AbstractVector{Float64},
+    domain::AbstractDomain;
+    sdf::AbstractFluidSDF = EmptySDF(),
+    mirror_band::Float64 = 0.0,
+    target_per_cell::Float64 = 4.0,
+    ambient_x::Union{Nothing, AbstractVector{Float64}} = nothing,
+    ambient_y::Union{Nothing, AbstractVector{Float64}} = nothing,
+    ambient_z::Union{Nothing, AbstractVector{Float64}} = nothing,
+    init_radius::Float64 = 0.0,
+)
+    prep = prepare_voronoi_sites_and_index(
+        backend, gen_x, gen_y, gen_z, domain;
+        sdf = sdf,
+        mirror_band = mirror_band,
+        target_per_cell = target_per_cell,
+        ambient_x = ambient_x,
+        ambient_y = ambient_y,
+        ambient_z = ambient_z,
+        init_radius = init_radius,
+        spatial_index = :grid,
+    )
+    return (
+        all_x = prep.all_x,
+        all_y = prep.all_y,
+        all_z = prep.all_z,
+        owned_all_sites = prep.owned_all_sites,
+        grid = prep.index,
+        n_fluid = prep.n_fluid,
+        n_fluid_and_wall = prep.n_fluid_and_wall,
+        r_init = prep.r_init,
+        band = prep.band,
+    )
+end
+
+function free_voronoi_search_index!(grid::SpatialGrid)
+    free_device_array!(grid.sorted_indices)
+    free_device_array!(grid.bucket_start)
+    free_device_array!(grid.bucket_end)
+    return nothing
+end
+
+free_voronoi_search_index!(lbvh::MortonLBVH) = free_lbvh!(lbvh)
+
+function launch_clip_voronoi_cells!(
+    backend,
+    ws::PolyhedronWorkspace,
+    status_codes::AbstractVector{Int32},
+    all_x::AbstractVector{Float64},
+    all_y::AbstractVector{Float64},
+    all_z::AbstractVector{Float64},
+    grid::SpatialGrid,
+    n_fluid::Int32,
+    n_fluid_and_wall::Int32,
+    r_init::Float64,
+    band::Float64,
+    domain::AbstractDomain,
+    sdf::AbstractFluidSDF,
+    max_planes::Int32,
+    max_vertices::Int32,
+    cell_offset::Int32,
+    n_launch::Int,
+)
     clip_voronoi_cells_kernel!(backend)(
         ws.plane_nx,
         ws.plane_ny,
@@ -1034,17 +1129,202 @@ function build_voronoi_cells!(
         grid.nx,
         grid.ny,
         grid.nz,
-        Int32(n_fluid),
-        Int32(n_fluid_and_wall),
+        n_fluid,
+        n_fluid_and_wall,
         r_init,
         band,
         domain,
         sdf,
-        Int32(MaxP),
-        Int32(MaxV);
-        ndrange = n_build,
+        max_planes,
+        max_vertices,
+        cell_offset;
+        ndrange = n_launch,
+    )
+    return nothing
+end
+
+function launch_clip_voronoi_cells!(
+    backend,
+    ws::PolyhedronWorkspace,
+    status_codes::AbstractVector{Int32},
+    all_x::AbstractVector{Float64},
+    all_y::AbstractVector{Float64},
+    all_z::AbstractVector{Float64},
+    lbvh::MortonLBVH,
+    n_fluid::Int32,
+    n_fluid_and_wall::Int32,
+    r_init::Float64,
+    band::Float64,
+    domain::AbstractDomain,
+    sdf::AbstractFluidSDF,
+    max_planes::Int32,
+    max_vertices::Int32,
+    cell_offset::Int32,
+    n_launch::Int,
+)
+    clip_voronoi_cells_lbvh_kernel!(backend)(
+        ws.plane_nx,
+        ws.plane_ny,
+        ws.plane_nz,
+        ws.plane_d,
+        ws.plane_neighbor,
+        ws.plane_tag,
+        ws.n_planes,
+        ws.vert_x,
+        ws.vert_y,
+        ws.vert_z,
+        ws.vert_p1,
+        ws.vert_p2,
+        ws.vert_p3,
+        ws.n_vertices,
+        ws.cell_scale,
+        ws.is_empty,
+        status_codes,
+        all_x,
+        all_y,
+        all_z,
+        lbvh.sorted_indices,
+        lbvh.inv_leaf,
+        lbvh.sorted_x,
+        lbvh.sorted_y,
+        lbvh.sorted_z,
+        lbvh.left_child,
+        lbvh.right_child,
+        lbvh.bbox_xmin,
+        lbvh.bbox_xmax,
+        lbvh.bbox_ymin,
+        lbvh.bbox_ymax,
+        lbvh.bbox_zmin,
+        lbvh.bbox_zmax,
+        lbvh.node_mask,
+        lbvh.n_points,
+        n_fluid,
+        n_fluid_and_wall,
+        r_init,
+        band,
+        domain,
+        sdf,
+        max_planes,
+        max_vertices,
+        cell_offset;
+        ndrange = n_launch,
+    )
+    return nothing
+end
+
+"""
+    build_voronoi_cells!(ws, metrics, status_codes, gen_x, gen_y, gen_z, domain; sdf=EmptySDF(), mirror_band=0.0, target_per_cell=4.0, ambient_x=nothing, ambient_y=nothing, ambient_z=nothing, init_radius=0.0, spatial_index=:auto, clipper_backend=:auto)
+
+Construct the exact 3D clipped Voronoi tessellation for fluid generators
+`(gen_x, gen_y, gen_z)` inside `domain` (`DomainBounds` or `UnboundedDomain`)
+and composite fluid `sdf` on-device, populating `ws` and computing exact
+cell/face metrics into `metrics`.
+
+Planar SDF components and non-periodic domain portals are clipped analytically
+as shared global half-spaces. Curved SDF components generate mirror-ghost
+generators across the local tangent plane (`FACE_SOLID_WALL`), and optional
+virtual ambient sites `(ambient_x, ambient_y, ambient_z)` clip open frontier
+directions (`FACE_OPEN`) as part of the same global site set so exact interior
+face reciprocity (`A_ij == A_ji`, `n_ij == -n_ji`, `c_ij == c_ji`) and
+watertightness hold to machine precision with zero outer bounding box.
+
+The `spatial_index` keyword selects between the GPU Morton LBVH (`:auto` or
+`:lbvh`, default) and the uniform bucket grid (`:grid`). The `clipper_backend`
+keyword selects between the compiled C++/Kokkos 3D clipper shim (`:auto` or
+`:kokkos`) and the pure-Julia reference clipper (`:julia`).
+"""
+function build_voronoi_cells!(
+    ws::PolyhedronWorkspace{MaxP, MaxV},
+    metrics::PolyhedronMetrics,
+    status_codes::AbstractVector{Int32},
+    gen_x::AbstractVector{Float64},
+    gen_y::AbstractVector{Float64},
+    gen_z::AbstractVector{Float64},
+    domain::AbstractDomain;
+    sdf::AbstractFluidSDF = EmptySDF(),
+    mirror_band::Float64 = 0.0,
+    target_per_cell::Float64 = 4.0,
+    ambient_x::Union{Nothing, AbstractVector{Float64}} = nothing,
+    ambient_y::Union{Nothing, AbstractVector{Float64}} = nothing,
+    ambient_z::Union{Nothing, AbstractVector{Float64}} = nothing,
+    init_radius::Float64 = 0.0,
+    spatial_index::Symbol = :auto,
+    clipper_backend::Symbol = :auto,
+) where {MaxP, MaxV}
+    backend = KernelAbstractions.get_backend(ws.plane_nx)
+    n_build = Int(ws.n_cells)
+    n_fluid = length(gen_x)
+    n_build <= n_fluid || error("workspace n_cells ($n_build) cannot exceed length(gen_x) ($n_fluid).")
+    length(gen_y) == n_fluid || error("gen_y length must match gen_x length.")
+    length(gen_z) == n_fluid || error("gen_z length must match gen_x length.")
+
+    if n_build == 0 || n_fluid == 0
+        return nothing
+    end
+
+    idx_mode = resolve_voronoi_spatial_index(spatial_index)
+    clip_mode = resolve_voronoi_clipper_backend(clipper_backend, idx_mode, MaxP, MaxV, backend)
+
+    prep = prepare_voronoi_sites_and_index(
+        backend, gen_x, gen_y, gen_z, domain;
+        sdf = sdf,
+        mirror_band = mirror_band,
+        target_per_cell = target_per_cell,
+        ambient_x = ambient_x,
+        ambient_y = ambient_y,
+        ambient_z = ambient_z,
+        init_radius = init_radius,
+        spatial_index = idx_mode,
     )
 
-    compute_polyhedron_metrics!(metrics, ws, gen_x, gen_y, gen_z)
-    return grid
+    if clip_mode === :kokkos
+        kokkos_clip_voronoi_workspace!(
+            backend,
+            ws,
+            metrics,
+            status_codes,
+            prep.all_x,
+            prep.all_y,
+            prep.all_z,
+            prep.index,
+            prep.n_fluid,
+            prep.n_fluid_and_wall,
+            prep.r_init,
+            prep.band,
+            domain,
+            sdf,
+            Int32(MaxP),
+            Int32(MaxV),
+            Int32(0),
+            n_build,
+        )
+    else
+        launch_clip_voronoi_cells!(
+            backend,
+            ws,
+            status_codes,
+            prep.all_x,
+            prep.all_y,
+            prep.all_z,
+            prep.index,
+            prep.n_fluid,
+            prep.n_fluid_and_wall,
+            prep.r_init,
+            prep.band,
+            domain,
+            sdf,
+            Int32(MaxP),
+            Int32(MaxV),
+            Int32(0),
+            n_build,
+        )
+        compute_polyhedron_metrics!(metrics, ws, gen_x, gen_y, gen_z)
+    end
+
+    if prep.owned_all_sites
+        free_device_array!(prep.all_x)
+        free_device_array!(prep.all_y)
+        free_device_array!(prep.all_z)
+    end
+    return prep.index
 end

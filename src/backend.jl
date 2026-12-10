@@ -61,3 +61,12 @@ to_host(device_array::AbstractArray) = Array(device_array)
 Block until all enqueued kernels on `backend` have completed.
 """
 synchronize_backend(backend) = KernelAbstractions.synchronize(backend)
+
+"""
+    free_device_array!(arr)
+
+Eagerly release device memory for GPU arrays (`CuArray`) back to the CUDA memory
+pool, acting as a no-op for host `Array` instances.
+"""
+free_device_array!(arr::CUDA.CuArray) = (CUDA.unsafe_free!(arr); nothing)
+free_device_array!(arr::AbstractArray) = nothing

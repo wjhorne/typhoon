@@ -2,10 +2,13 @@ F ?= test/unit/test_smoke.jl
 NP ?= 2
 CASE ?= examples/supersonic_sphere_unbounded.toml
 
-.PHONY: image bootstrap check-env shell test test-unit test-cred test-one test-mpi run run-mpi clean-depot
+.PHONY: image build-kokkos bootstrap check-env shell test test-unit test-cred test-one test-mpi run run-mpi clean-depot
 
 image:
 	./scripts/typhoon image
+
+build-kokkos:
+	./scripts/typhoon build-kokkos
 
 bootstrap:
 	./scripts/typhoon bootstrap

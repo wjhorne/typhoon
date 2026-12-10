@@ -184,6 +184,7 @@ const ALLOWED_SOLVER_KEYS = Set([
     "pcg_rtol",
     "pcg_atol",
     "pcg_max_iters",
+    "preconditioner",
     "cfl_conv",
     "cfl_exp",
 ])
@@ -400,6 +401,7 @@ struct SolverSpec
     pcg_max_iters::Int
     cfl_conv::Float64
     cfl_exp::Float64
+    preconditioner::Symbol
 end
 
 function SolverSpec(;
@@ -418,9 +420,12 @@ function SolverSpec(;
     pcg_max_iters::Integer = 500,
     cfl_conv::Real = 0.4,
     cfl_exp::Real = 0.4,
+    preconditioner::Symbol = :auto,
 )
     scheme in (:explicit, :ssprk2, :imex, :imex_rk2) ||
         throw(ArgumentError("Unsupported solver scheme=$(repr(scheme)). Expected :explicit, :ssprk2, :imex, or :imex_rk2."))
+    preconditioner in (:auto, :amg, :jacobi) ||
+        throw(ArgumentError("Unsupported solver preconditioner=$(repr(preconditioner)). Expected :auto, :amg, or :jacobi."))
     Float64(ma_limit) >= 0.0 || throw(ArgumentError("SolverSpec requires ma_limit >= 0."))
     Float64(cfl_stiff_hi) > Float64(cfl_stiff_lo) || throw(ArgumentError("SolverSpec requires cfl_stiff_hi > cfl_stiff_lo."))
     Float64(sigma_p_hi) > Float64(sigma_p_lo) || throw(ArgumentError("SolverSpec requires sigma_p_hi > sigma_p_lo."))
@@ -446,6 +451,7 @@ function SolverSpec(;
         Int(pcg_max_iters),
         Float64(cfl_conv),
         Float64(cfl_exp),
+        preconditioner,
     )
 end
 
@@ -1213,6 +1219,17 @@ function parse_case_toml(toml_str::AbstractString)
         throw(ArgumentError("Unsupported solver.limiter=$(repr(lim_str)). Expected \"first_order\", \"barth_jespersen\", \"venkatakrishnan\", or \"unlimited\"."))
     end
 
+    prec_str = lowercase(strip(String(get(sol_tbl, "preconditioner", "auto"))))
+    prec_sym = if prec_str == "auto"
+        :auto
+    elseif prec_str == "amg"
+        :amg
+    elseif prec_str == "jacobi"
+        :jacobi
+    else
+        throw(ArgumentError("Unsupported solver.preconditioner=$(repr(prec_str)). Expected \"auto\", \"amg\", or \"jacobi\"."))
+    end
+
     cfl_base = parse_float_value(get(sim_tbl, "cfl", 0.4), "simulation.cfl")
     solver_spec = SolverSpec(
         scheme = scheme_sym,
@@ -1230,6 +1247,7 @@ function parse_case_toml(toml_str::AbstractString)
         pcg_max_iters = parse_int_value(get(sol_tbl, "pcg_max_iters", 500), "solver.pcg_max_iters"),
         cfl_conv = parse_float_value(get(sol_tbl, "cfl_conv", cfl_base), "solver.cfl_conv"),
         cfl_exp = parse_float_value(get(sol_tbl, "cfl_exp", cfl_base), "solver.cfl_exp"),
+        preconditioner = prec_sym,
     )
 
     turb_tbl = get(raw, "turbulence", Dict{String, Any}())
@@ -1420,6 +1438,7 @@ function build_imex_config(case::SimulationCase, fv_cfg::ExplicitFVConfig)
         pcg_max_iters = case.solver.pcg_max_iters,
         cfl_conv = case.solver.cfl_conv,
         cfl_exp = case.solver.cfl_exp,
+        preconditioner = case.solver.preconditioner,
     )
 end
 
@@ -1473,6 +1492,127 @@ function generate_bounded_lattice_points(domain::DomainBounds, sdf::AbstractFlui
     end
     !isempty(xs) || error("Bounded mesh generation produced zero valid fluid generators.")
     return (xs, ys, zs)
+end
+
+function choose_rank_grid_3d(n_ranks::Int, nx::Int, ny::Int, nz::Int)
+    best_p = (1, 1, n_ranks)
+    best_cost = Inf
+    for px in 1:n_ranks
+        mod(n_ranks, px) == 0 || continue
+        rem_yz = div(n_ranks, px)
+        for py in 1:rem_yz
+            mod(rem_yz, py) == 0 || continue
+            pz = div(rem_yz, py)
+            sx = Float64(nx) / Float64(px)
+            sy = Float64(ny) / Float64(py)
+            sz = Float64(nz) / Float64(pz)
+            surface = (px > 1 ? sy * sz : 0.0) + (py > 1 ? sx * sz : 0.0) + (pz > 1 ? sx * sy : 0.0)
+            aspect = max(sx, sy, sz) / max(min(sx, sy, sz), 1.0e-6)
+            cost = surface + 1.0e-3 * aspect
+            if cost < best_cost
+                best_cost = cost
+                best_p = (px, py, pz)
+            end
+        end
+    end
+    return best_p
+end
+
+function split_axis_range(n_axis::Int, n_parts::Int, coord::Int)
+    base = div(n_axis, n_parts)
+    rem = mod(n_axis, n_parts)
+    start_idx = coord * base + min(coord, rem)
+    len = base + (coord < rem ? 1 : 0)
+    return (start_idx, start_idx + len - 1)
+end
+
+@inline function lattice_point_hash_seed(seed::UInt64, i::Int, j::Int, k::Int)
+    h = seed ⊻ (UInt64(i + 1) * 0x9e3779b97f4a7c15) ⊻
+        (UInt64(j + 1) * 0xbf58476d1ce4e5b9) ⊻
+        (UInt64(k + 1) * 0x94d049bb133111eb)
+    return h
+end
+
+"""
+    generate_bounded_lattice_points_distributed(domain::DomainBounds, sdf::AbstractFluidSDF, mesh::MeshInitSpec, comm::MPI.Comm) -> NamedTuple
+
+Generate only this MPI rank's owned slice of a bounded 3D lattice (with
+optional SDF exclusion and deterministic per-cell jitter) using a balanced 3D
+Cartesian rank decomposition `(px, py, pz)` so startup memory and work scale as
+`O(N_global / n_ranks)` instead of replicating the global cloud on every rank.
+"""
+function generate_bounded_lattice_points_distributed(
+    domain::DomainBounds,
+    sdf::AbstractFluidSDF,
+    mesh::MeshInitSpec,
+    comm::MPI.Comm,
+)
+    rank = MPI.Comm_rank(comm)
+    n_ranks = MPI.Comm_size(comm)
+    px, py, pz = choose_rank_grid_3d(n_ranks, mesh.nx, mesh.ny, mesh.nz)
+
+    rx = mod(rank, px)
+    ry = mod(div(rank, px), py)
+    rz = div(rank, px * py)
+
+    ix0, ix1 = split_axis_range(mesh.nx, px, rx)
+    iy0, iy1 = split_axis_range(mesh.ny, py, ry)
+    iz0, iz1 = split_axis_range(mesh.nz, pz, rz)
+
+    lx, ly, lz = domain_lengths(domain)
+    dx = lx / Float64(mesh.nx)
+    dy = ly / Float64(mesh.ny)
+    dz = lz / Float64(mesh.nz)
+    h_clear = 0.25 * min(dx, dy, dz)
+
+    cap = max(0, (ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1))
+    xs = Float64[]; sizehint!(xs, cap)
+    ys = Float64[]; sizehint!(ys, cap)
+    zs = Float64[]; sizehint!(zs, cap)
+
+    seed_u64 = UInt64(max(mesh.seed, 1))
+    for k in iz0:iz1, j in iy0:iy1, i in ix0:ix1
+        jx = 0.0
+        jy = 0.0
+        jz = 0.0
+        if mesh.jitter > 0.0
+            rng = lattice_point_hash_seed(seed_u64, i, j, k)
+            rng, rx_u = deterministic_unit_rand(rng)
+            rng, ry_u = deterministic_unit_rand(rng)
+            rng, rz_u = deterministic_unit_rand(rng)
+            jx = (2.0 * rx_u - 1.0) * mesh.jitter * dx
+            jy = (2.0 * ry_u - 1.0) * mesh.jitter * dy
+            jz = (2.0 * rz_u - 1.0) * mesh.jitter * dz
+        end
+        x = clamp(domain.xmin + (Float64(i) + 0.5) * dx + jx, domain.xmin + 1.0e-9 * lx, domain.xmax - 1.0e-9 * lx)
+        y = clamp(domain.ymin + (Float64(j) + 0.5) * dy + jy, domain.ymin + 1.0e-9 * ly, domain.ymax - 1.0e-9 * ly)
+        z = clamp(domain.zmin + (Float64(k) + 0.5) * dz + jz, domain.zmin + 1.0e-9 * lz, domain.zmax - 1.0e-9 * lz)
+        if point_inside_domain_and_sdf(domain, sdf, x, y, z)
+            phi, _, _, _ = eval_sdf(sdf, x, y, z)
+            if !isfinite(phi) || phi >= h_clear
+                push!(xs, x)
+                push!(ys, y)
+                push!(zs, z)
+            end
+        end
+    end
+
+    n_owned = Int64(length(xs))
+    all_counts = MPI.Allgather(n_owned, comm)
+    global_n_cells = sum(all_counts)
+    global_n_cells > 0 || error("Distributed bounded mesh generation produced zero valid fluid generators.")
+    owned_offset = rank == 0 ? Int64(0) : sum(all_counts[1:rank])
+    gids = n_owned > 0 ? UInt64.((owned_offset + 1):(owned_offset + n_owned)) : UInt64[]
+
+    return (
+        x = xs,
+        y = ys,
+        z = zs,
+        global_ids = gids,
+        owned_offset = owned_offset,
+        global_n_cells = global_n_cells,
+        rank_grid = (px, py, pz),
+    )
 end
 
 function initialize_case_state!(
@@ -1959,6 +2099,7 @@ function run_simulation_single_rank!(
                     ambient_velocity = amb_vel,
                     max_planes = case.max_planes,
                     max_vertices = case.max_vertices,
+                    preconditioner = case.solver.preconditioner,
                 )
             else
                 build_moving_voronoi_step(
@@ -1968,6 +2109,7 @@ function run_simulation_single_rank!(
                     sdf_mid = sdf_mid,
                     max_planes = case.max_planes,
                     max_vertices = case.max_vertices,
+                    preconditioner = case.solver.preconditioner,
                 )
             end
         end
@@ -2145,6 +2287,10 @@ function run_simulation_distributed!(
     case.domain isa DomainBounds ||
         throw(ArgumentError("Multi-rank MPI run_simulation! requires a bounded DomainBounds."))
 
+    if backend isa CUDABackend
+        bind_mpi_gpu_device!(comm)
+    end
+
     rank = MPI.Comm_rank(comm)
     t_wall0 = time()
     rb_states = [b.rigid_body for b in case.bodies]
@@ -2155,8 +2301,7 @@ function run_simulation_distributed!(
     has_body_force = any(x -> x != 0.0, case.body_force)
 
     sdf_cur = build_composite_sdf(case.bodies, rb_states)
-    xs_h, ys_h, zs_h = generate_bounded_lattice_points(case.domain, sdf_cur, case.mesh)
-    part = partition_generators_morton(xs_h, ys_h, zs_h, case.domain, comm)
+    part = generate_bounded_lattice_points_distributed(case.domain, sdf_cur, case.mesh, comm)
 
     owned_x = to_device(backend, part.x)
     owned_y = to_device(backend, part.y)
@@ -2278,6 +2423,8 @@ function run_simulation_distributed!(
                 sdf_end = sdf_end,
                 max_planes = case.max_planes,
                 max_vertices = case.max_vertices,
+                mesh_start_cached = mesh_cur,
+                preconditioner = case.solver.preconditioner,
             )
             max_gcl = max(max_gcl, dstep.max_gcl_residual)
             step_mesh = dstep.mesh_mid
@@ -2400,9 +2547,12 @@ function run_simulation_distributed!(
             fname = joinpath(case.output.directory, "$(case.output.prefix)_step$(format_step_number(step_idx)).vtkhdf")
             extra = (case.output.include_mu_t && last_mu_t !== nothing) ? (mu_t = last_mu_t,) : NamedTuple()
             write_vtkhdf_polyhedra_parallel(
-                fname, mesh_cur.ws, mesh_cur.metrics, owned_x, owned_y, owned_z, state, case.eos, comm;
+                fname, mesh_cur, state, case.eos, case.domain;
+                sdf = sdf_cur,
                 time = t_cur,
                 extra_cell_scalars = extra,
+                max_planes = case.max_planes,
+                max_vertices = case.max_vertices,
             )
             push!(written_files, fname)
         end
@@ -2415,9 +2565,12 @@ function run_simulation_distributed!(
         fname = joinpath(case.output.directory, "$(case.output.prefix)_final.vtkhdf")
         extra = (case.output.include_mu_t && last_mu_t !== nothing) ? (mu_t = last_mu_t,) : NamedTuple()
         write_vtkhdf_polyhedra_parallel(
-            fname, mesh_cur.ws, mesh_cur.metrics, owned_x, owned_y, owned_z, state, case.eos, comm;
+            fname, mesh_cur, state, case.eos, case.domain;
+            sdf = sdf_cur,
             time = t_cur,
             extra_cell_scalars = extra,
+            max_planes = case.max_planes,
+            max_vertices = case.max_vertices,
         )
         push!(written_files, fname)
     end
