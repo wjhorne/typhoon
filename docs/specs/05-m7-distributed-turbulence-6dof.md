@@ -49,6 +49,7 @@ Source of truth distilled from the `typhoon` Architecture Specification (Section
 - **GPU-Compatible (`isbits`) Rigid-Body SDF Primitives:**
   - `Quaternion64(w, x, y, z)`: unit quaternion algebra (composition, conjugation, vector rotation, SLERP, exponential map).
   - `CapsuleObstacleSDF(half_length, radius)`: smooth axisymmetric body centered at the origin along local $x$-axis with exact analytical $\phi(\mathbf{x})$ and unit gradient everywhere, producing non-zero pitching torque at angle of attack.
+  - `RoundedPlateObstacleSDF(half_length, half_width, radius)`: thin flat plate (zero-thickness rectangle in the local $z=0$ plane inflated by `radius`) with exact $\phi$ and unit gradient, used for lifting surfaces such as rotor blades (local $x$ = span, $y$ = chord).
   - `RigidBodySDF{S <: AbstractFluidSDF}(inner, cx, cy, cz, quat)`: rigid-body pose wrapper transforming world coordinates into body-fixed coordinates for `eval_sdf`, `try_mirror_ghost`, and `interpolate_sdf` (linear translation + quaternion SLERP).
 - **Aerodynamic Traction Integration (`integrate_wall_forces_and_torques`):**
   - Exact on-device reduction over `FACE_SOLID_WALL` faces:

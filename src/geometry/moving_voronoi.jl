@@ -130,6 +130,16 @@ function interpolate_sdf(s0::CapsuleObstacleSDF, s1::CapsuleObstacleSDF, theta::
     )
 end
 
+function interpolate_sdf(s0::RoundedPlateObstacleSDF, s1::RoundedPlateObstacleSDF, theta::Float64)
+    w0 = 1.0 - theta
+    w1 = theta
+    return RoundedPlateObstacleSDF(
+        w0 * s0.half_length + w1 * s1.half_length,
+        w0 * s0.half_width + w1 * s1.half_width,
+        w0 * s0.radius + w1 * s1.radius,
+    )
+end
+
 function interpolate_sdf(s0::StadiumObstacleSDF, s1::StadiumObstacleSDF, theta::Float64)
     w0 = 1.0 - theta
     w1 = theta
@@ -691,6 +701,287 @@ end
     return _point_on_curved_tuple(Base.tail(t), cx, cy, cz, nx, ny, nz, r_cell)
 end
 
+
+@inline function reflect_point_across_leaf_sdf(sdf::AbstractFluidSDF, x::Float64, y::Float64, z::Float64)
+    phi, gx, gy, gz = eval_sdf(sdf, x, y, z)
+    if !isfinite(phi)
+        return (false, 0.0, 0.0, 0.0)
+    end
+    return (true, x - 2.0 * phi * gx, y - 2.0 * phi * gy, z - 2.0 * phi * gz)
+end
+
+@inline function periodic_separation_sq(
+    dx::Float64, dy::Float64, dz::Float64,
+    period_x::Float64, period_y::Float64, period_z::Float64,
+    is_periodic_x::Bool, is_periodic_y::Bool, is_periodic_z::Bool,
+)
+    ex = minimum_image_delta(dx, period_x, is_periodic_x)
+    ey = minimum_image_delta(dy, period_y, is_periodic_y)
+    ez = minimum_image_delta(dz, period_z, is_periodic_z)
+    return ex * ex + ey * ey + ez * ez
+end
+
+"""
+    match_mirror_ghost_motion(sdf_start, sdf_mid, sdf_end, xm, ym, zm, xs, ys, zs, xe, ye, ze, ghost_x, ghost_y, ghost_z, tol_sq, periods...)
+
+Test whether the midpoint mirror ghost of a fluid generator (midpoint position
+`(xm, ym, zm)`) across any curved leaf of `sdf_mid` coincides, to within `sqrt(tol_sq)`
+under periodic minimum imaging, with the wall-ghost site `(ghost_x, ghost_y, ghost_z)`
+that produced a solid-wall bisector face. On a match, the same leaf of `sdf_start` and
+`sdf_end` mirrors the generator's start and end positions, and the minimum-image ghost
+displacement over the step is returned as `(true, dgx, dgy, dgz)`.
+
+Composite SDFs are walked leaf by leaf in the same flattened order used for ghost
+generation; `sdf_start`, `sdf_mid`, and `sdf_end` must share one component structure.
+"""
+@inline function match_mirror_ghost_motion(
+    s0::AbstractFluidSDF, sm::AbstractFluidSDF, s1::AbstractFluidSDF,
+    xm::Float64, ym::Float64, zm::Float64,
+    xs::Float64, ys::Float64, zs::Float64,
+    xe::Float64, ye::Float64, ze::Float64,
+    ghost_x::Float64, ghost_y::Float64, ghost_z::Float64,
+    tol_sq::Float64,
+    period_x::Float64, period_y::Float64, period_z::Float64,
+    is_periodic_x::Bool, is_periodic_y::Bool, is_periodic_z::Bool,
+)
+    if is_planar_sdf(sm)
+        return (false, 0.0, 0.0, 0.0)
+    end
+    ok_m, gmx, gmy, gmz = reflect_point_across_leaf_sdf(sm, xm, ym, zm)
+    ok_m || return (false, 0.0, 0.0, 0.0)
+    sep_sq = periodic_separation_sq(
+        gmx - ghost_x, gmy - ghost_y, gmz - ghost_z,
+        period_x, period_y, period_z, is_periodic_x, is_periodic_y, is_periodic_z,
+    )
+    sep_sq <= tol_sq || return (false, 0.0, 0.0, 0.0)
+    ok_s, gsx, gsy, gsz = reflect_point_across_leaf_sdf(s0, xs, ys, zs)
+    ok_e, gex, gey, gez = reflect_point_across_leaf_sdf(s1, xe, ye, ze)
+    (ok_s && ok_e) || return (false, 0.0, 0.0, 0.0)
+    return (
+        true,
+        minimum_image_delta(gex - gsx, period_x, is_periodic_x),
+        minimum_image_delta(gey - gsy, period_y, is_periodic_y),
+        minimum_image_delta(gez - gsz, period_z, is_periodic_z),
+    )
+end
+
+@inline function match_mirror_ghost_motion(
+    c0::CompositeSDF, cm::CompositeSDF, c1::CompositeSDF,
+    xm::Float64, ym::Float64, zm::Float64,
+    xs::Float64, ys::Float64, zs::Float64,
+    xe::Float64, ye::Float64, ze::Float64,
+    ghost_x::Float64, ghost_y::Float64, ghost_z::Float64,
+    tol_sq::Float64,
+    period_x::Float64, period_y::Float64, period_z::Float64,
+    is_periodic_x::Bool, is_periodic_y::Bool, is_periodic_z::Bool,
+)
+    return _match_mirror_ghost_motion_tuple(
+        c0.components, cm.components, c1.components,
+        xm, ym, zm, xs, ys, zs, xe, ye, ze, ghost_x, ghost_y, ghost_z, tol_sq,
+        period_x, period_y, period_z, is_periodic_x, is_periodic_y, is_periodic_z,
+    )
+end
+
+@inline _match_mirror_ghost_motion_tuple(::Tuple{}, ::Tuple{}, ::Tuple{}, args...) = (false, 0.0, 0.0, 0.0)
+@inline function _match_mirror_ghost_motion_tuple(t0::Tuple, tm::Tuple, t1::Tuple, args...)
+    hit = match_mirror_ghost_motion(first(t0), first(tm), first(t1), args...)
+    hit[1] && return hit
+    return _match_mirror_ghost_motion_tuple(Base.tail(t0), Base.tail(tm), Base.tail(t1), args...)
+end
+
+"""
+    find_wall_ghost_source_motion(owner, wall_source, ghost_x, ghost_y, ghost_z, tol_sq, gen_*_mid, gen_*_start, gen_*_end, cell_face_offsets, cell_face_ids, face_owner, face_neighbor, face_tag, sdf_start, sdf_mid, sdf_end, periods...)
+
+Identify the fluid generator whose curved-SDF mirror ghost is the wall-ghost site
+`(ghost_x, ghost_y, ghost_z)` bounding a solid-wall face of cell `owner`. The clip-time
+source `wall_source` (from `CompactVoronoiMesh.face_wall_source`, `0` if unknown) is
+tested first; otherwise the owner itself and its 1-ring and 2-ring face-graph neighbors
+are searched, which misses ghosts reflected through thin bodies from the far side. Returns
+`(true, dgx, dgy, dgz)` with the ghost's displacement across the step, or
+`(false, 0.0, 0.0, 0.0)` when no source is found.
+"""
+@inline function find_wall_ghost_source_motion(
+    owner::Int32,
+    wall_source::Int32,
+    ghost_x::Float64, ghost_y::Float64, ghost_z::Float64,
+    tol_sq::Float64,
+    gen_x_mid, gen_y_mid, gen_z_mid,
+    gen_x_start, gen_y_start, gen_z_start,
+    gen_x_end, gen_y_end, gen_z_end,
+    cell_face_offsets, cell_face_ids, face_owner, face_neighbor, face_tag,
+    sdf_start::AbstractFluidSDF, sdf_mid::AbstractFluidSDF, sdf_end::AbstractFluidSDF,
+    period_x::Float64, period_y::Float64, period_z::Float64,
+    is_periodic_x::Bool, is_periodic_y::Bool, is_periodic_z::Bool,
+)
+    @inbounds begin
+        if wall_source > Int32(0)
+            hit = match_mirror_ghost_motion(
+                sdf_start, sdf_mid, sdf_end,
+                gen_x_mid[wall_source], gen_y_mid[wall_source], gen_z_mid[wall_source],
+                gen_x_start[wall_source], gen_y_start[wall_source], gen_z_start[wall_source],
+                gen_x_end[wall_source], gen_y_end[wall_source], gen_z_end[wall_source],
+                ghost_x, ghost_y, ghost_z, tol_sq,
+                period_x, period_y, period_z, is_periodic_x, is_periodic_y, is_periodic_z,
+            )
+            hit[1] && return hit
+        end
+        hit = match_mirror_ghost_motion(
+            sdf_start, sdf_mid, sdf_end,
+            gen_x_mid[owner], gen_y_mid[owner], gen_z_mid[owner],
+            gen_x_start[owner], gen_y_start[owner], gen_z_start[owner],
+            gen_x_end[owner], gen_y_end[owner], gen_z_end[owner],
+            ghost_x, ghost_y, ghost_z, tol_sq,
+            period_x, period_y, period_z, is_periodic_x, is_periodic_y, is_periodic_z,
+        )
+        hit[1] && return hit
+        for ring_idx in cell_face_offsets[owner]:(cell_face_offsets[owner + Int32(1)] - Int32(1))
+            f1 = cell_face_ids[ring_idx]
+            t1 = face_tag[f1]
+            (t1 == FACE_INTERIOR || t1 == FACE_PERIODIC) || continue
+            j1 = face_owner[f1] == owner ? face_neighbor[f1] : face_owner[f1]
+            (j1 > Int32(0) && j1 != owner) || continue
+            hit = match_mirror_ghost_motion(
+                sdf_start, sdf_mid, sdf_end,
+                gen_x_mid[j1], gen_y_mid[j1], gen_z_mid[j1],
+                gen_x_start[j1], gen_y_start[j1], gen_z_start[j1],
+                gen_x_end[j1], gen_y_end[j1], gen_z_end[j1],
+                ghost_x, ghost_y, ghost_z, tol_sq,
+                period_x, period_y, period_z, is_periodic_x, is_periodic_y, is_periodic_z,
+            )
+            hit[1] && return hit
+        end
+        for ring_idx in cell_face_offsets[owner]:(cell_face_offsets[owner + Int32(1)] - Int32(1))
+            f1 = cell_face_ids[ring_idx]
+            t1 = face_tag[f1]
+            (t1 == FACE_INTERIOR || t1 == FACE_PERIODIC) || continue
+            j1 = face_owner[f1] == owner ? face_neighbor[f1] : face_owner[f1]
+            (j1 > Int32(0) && j1 != owner) || continue
+            for ring2_idx in cell_face_offsets[j1]:(cell_face_offsets[j1 + Int32(1)] - Int32(1))
+                f2 = cell_face_ids[ring2_idx]
+                t2 = face_tag[f2]
+                (t2 == FACE_INTERIOR || t2 == FACE_PERIODIC) || continue
+                j2 = face_owner[f2] == j1 ? face_neighbor[f2] : face_owner[f2]
+                (j2 > Int32(0) && j2 != owner && j2 != j1) || continue
+                hit = match_mirror_ghost_motion(
+                    sdf_start, sdf_mid, sdf_end,
+                    gen_x_mid[j2], gen_y_mid[j2], gen_z_mid[j2],
+                    gen_x_start[j2], gen_y_start[j2], gen_z_start[j2],
+                    gen_x_end[j2], gen_y_end[j2], gen_z_end[j2],
+                    ghost_x, ghost_y, ghost_z, tol_sq,
+                    period_x, period_y, period_z, is_periodic_x, is_periodic_y, is_periodic_z,
+                )
+                hit[1] && return hit
+            end
+        end
+    end
+    return (false, 0.0, 0.0, 0.0)
+end
+
+
+@inline wall_ghost_periodicity(::Nothing) = (1.0, 1.0, 1.0, false, false, false)
+@inline function wall_ghost_periodicity(domain::AbstractDomain)
+    return (
+        domain.periodic_x ? (domain.xmax - domain.xmin) : 1.0,
+        domain.periodic_y ? (domain.ymax - domain.ymin) : 1.0,
+        domain.periodic_z ? (domain.zmax - domain.zmin) : 1.0,
+        domain.periodic_x,
+        domain.periodic_y,
+        domain.periodic_z,
+    )
+end
+
+const WALL_GHOST_MATCH_RELATIVE_TOL = 1.0e-8
+
+"""
+    solid_wall_face_swept_volume(owner, wall_source, resolve_wall_ghost_motion, ...) -> (swept_volume, bnd_priority)
+
+Baseline swept volume of a solid-wall face over one moving step.
+
+Curved-SDF wall faces are Voronoi bisectors between the owner generator and a mirror
+ghost site `g = x_owner + 2 * dist_wall * n`. When the ghost's source generator is
+identified, the face moves with the same exact bisector kinematics used for interior
+faces, `w_n = 0.5 (w_i + w_g) . n + (w_i - w_g) . (c - m) / d`, with `w_g` the ghost's
+start-to-end displacement over `dt`; this is exact for rigid motion of generators and
+bodies regardless of how far the clipped face departs from the SDF tangent plane.
+Faces without an identifiable ghost (planar SDF and domain walls), or all faces when
+`resolve_wall_ghost_motion` is `false` (start/end positions unavailable, e.g. halo
+generators in the distributed step), fall back to the SDF level-set displacement
+`(phi_end - phi_start) * area` at the face centroid.
+"""
+@inline function solid_wall_face_swept_volume(
+    owner::Int32,
+    wall_source::Int32,
+    resolve_wall_ghost_motion::Bool,
+    area::Float64,
+    nx::Float64, ny::Float64, nz::Float64,
+    cx::Float64, cy::Float64, cz::Float64,
+    dist_wall::Float64,
+    r_cell::Float64,
+    dt::Float64,
+    gen_x_mid, gen_y_mid, gen_z_mid,
+    gen_x_start, gen_y_start, gen_z_start,
+    gen_x_end, gen_y_end, gen_z_end,
+    disp_x, disp_y, disp_z,
+    cell_face_offsets, cell_face_ids, face_owner, face_neighbor, face_tag,
+    sdf_start::AbstractFluidSDF, sdf_mid::AbstractFluidSDF, sdf_end::AbstractFluidSDF,
+    period_x::Float64, period_y::Float64, period_z::Float64,
+    is_periodic_x::Bool, is_periodic_y::Bool, is_periodic_z::Bool,
+)
+    @inbounds begin
+        xi = gen_x_mid[owner]
+        yi = gen_y_mid[owner]
+        zi = gen_z_mid[owner]
+        ghost_x = xi + 2.0 * dist_wall * nx
+        ghost_y = yi + 2.0 * dist_wall * ny
+        ghost_z = zi + 2.0 * dist_wall * nz
+        tol = WALL_GHOST_MATCH_RELATIVE_TOL * max(r_cell, dist_wall)
+        found, dgx, dgy, dgz = resolve_wall_ghost_motion ? find_wall_ghost_source_motion(
+            owner, wall_source, ghost_x, ghost_y, ghost_z, tol * tol,
+            gen_x_mid, gen_y_mid, gen_z_mid,
+            gen_x_start, gen_y_start, gen_z_start,
+            gen_x_end, gen_y_end, gen_z_end,
+            cell_face_offsets, cell_face_ids, face_owner, face_neighbor, face_tag,
+            sdf_start, sdf_mid, sdf_end,
+            period_x, period_y, period_z, is_periodic_x, is_periodic_y, is_periodic_z,
+        ) : (false, 0.0, 0.0, 0.0)
+        if found && dist_wall > 0.0
+            inv_dt = 1.0 / dt
+            wxi = disp_x[owner] * inv_dt
+            wyi = disp_y[owner] * inv_dt
+            wzi = disp_z[owner] * inv_dt
+            wxg = dgx * inv_dt
+            wyg = dgy * inv_dt
+            wzg = dgz * inv_dt
+            d_pair = 2.0 * dist_wall
+            mx = xi + dist_wall * nx
+            my = yi + dist_wall * ny
+            mz = zi + dist_wall * nz
+            wn_trans = 0.5 * ((wxi + wxg) * nx + (wyi + wyg) * ny + (wzi + wzg) * nz)
+            wn_rot = ((wxi - wxg) * (cx - mx) + (wyi - wyg) * (cy - my) + (wzi - wzg) * (cz - mz)) / d_pair
+            swept = dt * (wn_trans + wn_rot) * area
+            prio = abs(swept) > 1.0e-15 * r_cell * area ? UInt8(4) : UInt8(3)
+            return (swept, prio)
+        end
+
+        phi_m, gxm, gym, gzm = eval_sdf(sdf_mid, cx, cy, cz)
+        align = -(nx * gxm + ny * gym + nz * gzm)
+        on_sdf = isfinite(phi_m) && (abs(phi_m) <= 0.75 * r_cell) && (align > 0.5)
+        if on_sdf
+            phi_s, _, _, _ = eval_sdf(sdf_start, cx, cy, cz)
+            phi_e, _, _, _ = eval_sdf(sdf_end, cx, cy, cz)
+            dphi = phi_e - phi_s
+            if abs(dphi) > 1.0e-15 * r_cell
+                return (dphi * area, UInt8(4))
+            elseif point_on_curved_sdf(sdf_mid, cx, cy, cz, nx, ny, nz, r_cell)
+                return (dphi * area, UInt8(3))
+            else
+                return (dphi * area, UInt8(1))
+            end
+        end
+        return (0.0, UInt8(1))
+    end
+end
+
 @kernel function compute_baseline_swept_volumes_kernel!(
     face_swept_vol,
     face_dist,
@@ -716,6 +1007,15 @@ end
     @Const(disp_x),
     @Const(disp_y),
     @Const(disp_z),
+    @Const(gen_x_start),
+    @Const(gen_y_start),
+    @Const(gen_z_start),
+    @Const(gen_x_end),
+    @Const(gen_y_end),
+    @Const(gen_z_end),
+    @Const(cell_face_offsets),
+    @Const(cell_face_ids),
+    @Const(face_wall_source),
     dt::Float64,
     sdf_start::AbstractFluidSDF,
     sdf_mid::AbstractFluidSDF,
@@ -724,6 +1024,13 @@ end
     amb_vx::Float64,
     amb_vy::Float64,
     amb_vz::Float64,
+    period_x::Float64,
+    period_y::Float64,
+    period_z::Float64,
+    is_periodic_x::Bool,
+    is_periodic_y::Bool,
+    is_periodic_z::Bool,
+    resolve_wall_ghost_motion::Bool,
 )
     f = Int32(@index(Global))
     @inbounds begin
@@ -764,30 +1071,23 @@ end
             lap_weight[f] = (owner != nbr && area > 0.0) ? (area / d_f) : 0.0
             bnd_priority[f] = UInt8(0)
         elseif tag == FACE_SOLID_WALL
-            face_dist[f] = max(-d_loc, 1.0e-12 * cscale)
+            dist_wall = max(-d_loc, 1.0e-12 * cscale)
+            face_dist[f] = dist_wall
             lap_weight[f] = 0.0
 
             r_cell = sqrt(max(max_radius_sq[owner], 1.0e-30))
-            phi_m, gxm, gym, gzm = eval_sdf(sdf_mid, cx, cy, cz)
-            align = -(nx * gxm + ny * gym + nz * gzm)
-            on_sdf = isfinite(phi_m) && (abs(phi_m) <= 0.75 * r_cell) && (align > 0.5)
-
-            if on_sdf
-                phi_s, _, _, _ = eval_sdf(sdf_start, cx, cy, cz)
-                phi_e, _, _, _ = eval_sdf(sdf_end, cx, cy, cz)
-                dphi = phi_e - phi_s
-                face_swept_vol[f] = dphi * area
-                if abs(dphi) > 1.0e-15 * r_cell
-                    bnd_priority[f] = UInt8(4)
-                elseif point_on_curved_sdf(sdf_mid, cx, cy, cz, nx, ny, nz, r_cell)
-                    bnd_priority[f] = UInt8(3)
-                else
-                    bnd_priority[f] = UInt8(1)
-                end
-            else
-                face_swept_vol[f] = 0.0
-                bnd_priority[f] = UInt8(1)
-            end
+            swept_wall, prio_wall = solid_wall_face_swept_volume(
+                owner, face_wall_source[f], resolve_wall_ghost_motion, area, nx, ny, nz, cx, cy, cz, dist_wall, r_cell, dt,
+                gen_x_mid, gen_y_mid, gen_z_mid,
+                gen_x_start, gen_y_start, gen_z_start,
+                gen_x_end, gen_y_end, gen_z_end,
+                disp_x, disp_y, disp_z,
+                cell_face_offsets, cell_face_ids, face_owner, face_neighbor, face_tag,
+                sdf_start, sdf_mid, sdf_end,
+                period_x, period_y, period_z, is_periodic_x, is_periodic_y, is_periodic_z,
+            )
+            face_swept_vol[f] = swept_wall
+            bnd_priority[f] = prio_wall
         else
             face_dist[f] = max(-d_loc, 1.0e-12 * cscale)
             if has_ambient_frontier
@@ -837,6 +1137,15 @@ end
     @Const(disp_x),
     @Const(disp_y),
     @Const(disp_z),
+    @Const(gen_x_start),
+    @Const(gen_y_start),
+    @Const(gen_z_start),
+    @Const(gen_x_end),
+    @Const(gen_y_end),
+    @Const(gen_z_end),
+    @Const(cell_face_offsets),
+    @Const(cell_face_ids),
+    @Const(face_wall_source),
     dt::Float64,
     sdf_start::AbstractFluidSDF,
     sdf_mid::AbstractFluidSDF,
@@ -845,6 +1154,13 @@ end
     amb_vx::Float64,
     amb_vy::Float64,
     amb_vz::Float64,
+    period_x::Float64,
+    period_y::Float64,
+    period_z::Float64,
+    is_periodic_x::Bool,
+    is_periodic_y::Bool,
+    is_periodic_z::Bool,
+    resolve_wall_ghost_motion::Bool,
 )
     f = Int32(@index(Global))
     @inbounds begin
@@ -884,30 +1200,23 @@ end
             lap_weight[f] = (owner != nbr && area > 0.0) ? (area / d_f) : 0.0
             bnd_priority[f] = UInt8(0)
         elseif tag == FACE_SOLID_WALL
-            face_dist[f] = max(-d_loc, 1.0e-12 * cscale)
+            dist_wall = max(-d_loc, 1.0e-12 * cscale)
+            face_dist[f] = dist_wall
             lap_weight[f] = 0.0
 
             r_cell = sqrt(max(max_radius_sq[owner], 1.0e-30))
-            phi_m, gxm, gym, gzm = eval_sdf(sdf_mid, cx, cy, cz)
-            align = -(nx * gxm + ny * gym + nz * gzm)
-            on_sdf = isfinite(phi_m) && (abs(phi_m) <= 0.75 * r_cell) && (align > 0.5)
-
-            if on_sdf
-                phi_s, _, _, _ = eval_sdf(sdf_start, cx, cy, cz)
-                phi_e, _, _, _ = eval_sdf(sdf_end, cx, cy, cz)
-                dphi = phi_e - phi_s
-                face_swept_vol[f] = dphi * area
-                if abs(dphi) > 1.0e-15 * r_cell
-                    bnd_priority[f] = UInt8(4)
-                elseif point_on_curved_sdf(sdf_mid, cx, cy, cz, nx, ny, nz, r_cell)
-                    bnd_priority[f] = UInt8(3)
-                else
-                    bnd_priority[f] = UInt8(1)
-                end
-            else
-                face_swept_vol[f] = 0.0
-                bnd_priority[f] = UInt8(1)
-            end
+            swept_wall, prio_wall = solid_wall_face_swept_volume(
+                owner, face_wall_source[f], resolve_wall_ghost_motion, area, nx, ny, nz, cx, cy, cz, dist_wall, r_cell, dt,
+                gen_x_mid, gen_y_mid, gen_z_mid,
+                gen_x_start, gen_y_start, gen_z_start,
+                gen_x_end, gen_y_end, gen_z_end,
+                disp_x, disp_y, disp_z,
+                cell_face_offsets, cell_face_ids, face_owner, face_neighbor, face_tag,
+                sdf_start, sdf_mid, sdf_end,
+                period_x, period_y, period_z, is_periodic_x, is_periodic_y, is_periodic_z,
+            )
+            face_swept_vol[f] = swept_wall
+            bnd_priority[f] = prio_wall
         else
             face_dist[f] = max(-d_loc, 1.0e-12 * cscale)
             if has_ambient_frontier
@@ -1090,8 +1399,10 @@ function reconcile_moving_voronoi_step(
     pcg_max_iters::Integer = 0,
     preconditioner::Symbol = :auto,
     amg_config::AMGConfig = AMGConfig(),
+    domain::Union{Nothing, AbstractDomain} = nothing,
 )
     dt > 0.0 || error("dt must be strictly positive.")
+    wall_ghost_periods = wall_ghost_periodicity(domain)
     backend = KernelAbstractions.get_backend(graph_mid.face_area)
     n_cells = Int(graph_mid.n_cells)
     n_faces = Int(graph_mid.n_faces)
@@ -1128,6 +1439,15 @@ function reconcile_moving_voronoi_step(
             disp_x,
             disp_y,
             disp_z,
+            gen_x_start,
+            gen_y_start,
+            gen_z_start,
+            gen_x_end,
+            gen_y_end,
+            gen_z_end,
+            graph_mid.cell_face_offsets,
+            graph_mid.cell_face_ids,
+            zeros_device(backend, Int32, n_faces),
             dt,
             sdf_start,
             sdf_mid,
@@ -1135,7 +1455,9 @@ function reconcile_moving_voronoi_step(
             has_ambient_frontier,
             ambient_velocity[1],
             ambient_velocity[2],
-            ambient_velocity[3];
+            ambient_velocity[3],
+            wall_ghost_periods...,
+            true;
             ndrange = n_faces,
         )
     end
@@ -1356,8 +1678,10 @@ function reconcile_moving_voronoi_step(
     pcg_max_iters::Integer = 0,
     preconditioner::Symbol = :auto,
     amg_config::AMGConfig = AMGConfig(),
+    domain::Union{Nothing, AbstractDomain} = nothing,
 )
     dt > 0.0 || error("dt must be strictly positive.")
+    wall_ghost_periods = wall_ghost_periodicity(domain)
     graph_mid = mesh_mid.graph
     backend = KernelAbstractions.get_backend(graph_mid.face_area)
     n_cells = Int(graph_mid.n_cells)
@@ -1394,6 +1718,15 @@ function reconcile_moving_voronoi_step(
             disp_x,
             disp_y,
             disp_z,
+            gen_x_start,
+            gen_y_start,
+            gen_z_start,
+            gen_x_end,
+            gen_y_end,
+            gen_z_end,
+            graph_mid.cell_face_offsets,
+            graph_mid.cell_face_ids,
+            mesh_mid.face_wall_source,
             dt,
             sdf_start,
             sdf_mid,
@@ -1401,7 +1734,9 @@ function reconcile_moving_voronoi_step(
             has_ambient_frontier,
             ambient_velocity[1],
             ambient_velocity[2],
-            ambient_velocity[3];
+            ambient_velocity[3],
+            wall_ghost_periods...,
+            true;
             ndrange = n_faces,
         )
     end
@@ -1786,6 +2121,7 @@ function build_moving_voronoi_step(
         pcg_max_iters = pcg_max_iters,
         preconditioner = preconditioner,
         amg_config = amg_config,
+        domain = domain,
     )
 end
 

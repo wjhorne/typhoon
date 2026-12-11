@@ -195,6 +195,33 @@ end
         @test mesh_ng_k.graph.n_faces == 0
         @test maximum(abs.(to_host(mesh_ng_k.volume) .- res_per.vol)) < 1.0e-14
 
+        gx_dev, gy_dev, gz_dev = to_device(backend, xs_p), to_device(backend, ys_p), to_device(backend, zs_p)
+        @test_throws VoronoiCellCapacityError Typhoon.throw_voronoi_status_error(1, "test")
+        @test_throws ErrorException Typhoon.throw_voronoi_status_error(3, "test")
+        status_with_overflow = to_device(backend, Int32[0, 1, 0, 0, 2, 2, 0])
+        reported = try
+            Typhoon.check_voronoi_status_codes(status_with_overflow, "test"; cell_offset = 100)
+            nothing
+        catch err
+            err
+        end
+        @test reported isa VoronoiCellCapacityError
+        @test reported.status == 2
+        @test reported.cell == 105
+        @test occursin("Voronoi cell 105", sprint(showerror, reported))
+        @test Typhoon.check_voronoi_status_codes(to_device(backend, zeros(Int32, 4)), "test") === nothing
+        for extract in (false, true)
+            mesh_overflow_retry = build_voronoi_compact(
+                backend, gx_dev, gy_dev, gz_dev, dom_per;
+                extract_graph = extract, spatial_index = :lbvh, clipper_backend = :kokkos,
+                max_planes = 12, max_vertices = 40,
+            )
+            @test maximum(abs.(to_host(mesh_overflow_retry.volume) .- res_per.vol)) < 1.0e-13
+            if extract
+                @test mesh_overflow_retry.graph.n_faces == res_per.n_faces
+            end
+        end
+
         dom_box = closed_box_domain(0.0, 1.0, 0.0, 1.0, 0.0, 1.0)
         xs_reg = Float64[]; ys_reg = Float64[]; zs_reg = Float64[]
         for k in 0:3, j in 0:3, i in 0:3
@@ -298,6 +325,19 @@ end
         end
         res_st = verify_kokkos_vs_julia_parity(backend, xs_st, ys_st, zs_st, dom_st; sdf = stad, mirror_band = 0.35)
 
+        q_plate = quat_normalize(Quaternion64(0.92, 0.18, 0.30, -0.16))
+        rb_plate = RigidBodySDF(RoundedPlateObstacleSDF(0.30, 0.12, 0.06), -0.05, 0.07, -0.03, q_plate)
+        xs_pl = Float64[]; ys_pl = Float64[]; zs_pl = Float64[]
+        for k in 0:6, j in 0:6, i in 0:6
+            x = -1.0 + (i + 0.5 + 0.15 * (rand(rng) - 0.5)) * (2.0 / 7.0)
+            y = -1.0 + (j + 0.5 + 0.15 * (rand(rng) - 0.5)) * (2.0 / 7.0)
+            z = -1.0 + (k + 0.5 + 0.15 * (rand(rng) - 0.5)) * (2.0 / 7.0)
+            if point_inside_domain_and_sdf(dom_c, rb_plate, x, y, z)
+                push!(xs_pl, x); push!(ys_pl, y); push!(zs_pl, z)
+            end
+        end
+        res_pl = verify_kokkos_vs_julia_parity(backend, xs_pl, ys_pl, zs_pl, dom_c; sdf = rb_plate, mirror_band = 0.30)
+
         dom_ub = unbounded_domain()
         sphere_ub = SphereObstacleSDF(0.0, 0.0, 0.0, 0.4)
         cfg_ub = ActiveSetConfig(h0 = 0.12, growth_rate = 0.25, h_max = 0.4, collar_layers = 3)
@@ -326,6 +366,7 @@ end
             cpu_ref["cyl"] = res_cyl
             cpu_ref["rb"] = res_rb
             cpu_ref["st"] = res_st
+            cpu_ref["pl"] = res_pl
             cpu_ref["ub"] = res_ub
         else
             for (k, gres) in (
@@ -338,6 +379,7 @@ end
                 ("cyl", res_cyl),
                 ("rb", res_rb),
                 ("st", res_st),
+                ("pl", res_pl),
                 ("ub", res_ub),
             )
                 cref = cpu_ref[k]

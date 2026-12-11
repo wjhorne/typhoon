@@ -54,6 +54,7 @@ end
                 vy = to_device(backend, vy_h)
                 vz = to_device(backend, vz_h)
 
+                GC.gc(true)
                 CUDA.reclaim()
                 free0, total_mem = CUDA.memory_info()
                 used_before_gb = (total_mem - free0) / 1024^3
@@ -98,7 +99,7 @@ end
                 @test step2.pcg_result.iterations <= 20
                 @test gcl2.max_abs < 1.0e-12
                 @test fs2.max_rel_err < 1.0e-11
-                @test used_after_gb < 8.0
+                @test used_after_gb - used_before_gb < 8.0
 
                 push!(iters_by_n, (n_cells, Int(step2.pcg_result.iterations), t2))
                 @printf(

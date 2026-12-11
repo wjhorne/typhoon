@@ -156,7 +156,7 @@ end
                 if is_canonical_owned_face(cell_idx, nbr, tag, fnx, fny, fnz)
                     out += Int32(1)
                     face_owner[out] = cell_idx
-                    face_neighbor[out] = nbr
+                    face_neighbor[out] = max(nbr, Int32(0))
                     face_owner_plane[out] = p
                     face_tag[out] = tag
                     face_area[out] = m_face_area[cell_idx, p]
@@ -675,7 +675,7 @@ cell-level geometric scalars (`volume`, `centroid_x/y/z`, `cell_scale`,
 `max_radius_sq`), dropping the `~13 KB/cell` polyhedron clipping scratchpad
 immediately after extraction.
 """
-struct CompactVoronoiMesh{FG <: FaceGraph, VF <: AbstractVector{Float64}}
+struct CompactVoronoiMesh{FG <: FaceGraph, VF <: AbstractVector{Float64}, VI <: AbstractVector{Int32}}
     n_cells::Int32
     graph::FG
     face_plane_d::VF
@@ -685,6 +685,79 @@ struct CompactVoronoiMesh{FG <: FaceGraph, VF <: AbstractVector{Float64}}
     centroid_z::VF
     cell_scale::VF
     max_radius_sq::VF
+    face_wall_source::VI
+end
+
+function CompactVoronoiMesh(
+    n_cells::Int32,
+    graph::FaceGraph,
+    face_plane_d::AbstractVector{Float64},
+    volume::AbstractVector{Float64},
+    centroid_x::AbstractVector{Float64},
+    centroid_y::AbstractVector{Float64},
+    centroid_z::AbstractVector{Float64},
+    cell_scale::AbstractVector{Float64},
+    max_radius_sq::AbstractVector{Float64},
+)
+    backend = KernelAbstractions.get_backend(volume)
+    face_wall_source = zeros_device(backend, Int32, Int(graph.n_faces))
+    return CompactVoronoiMesh(
+        n_cells, graph, face_plane_d, volume, centroid_x, centroid_y, centroid_z,
+        cell_scale, max_radius_sq, face_wall_source,
+    )
+end
+
+@kernel function split_wall_ghost_sources_kernel!(
+    face_wall_source,
+    face_neighbor,
+    @Const(face_tag),
+    @Const(ghost_source),
+    n_fluid::Int32,
+)
+    f = Int32(@index(Global))
+    @inbounds begin
+        nbr = face_neighbor[f]
+        if nbr < Int32(0)
+            site = -nbr
+            if face_tag[f] == FACE_SOLID_WALL
+                face_wall_source[f] = site <= n_fluid ? site : ghost_source[site - n_fluid]
+            else
+                face_wall_source[f] = Int32(0)
+            end
+            face_neighbor[f] = Int32(0)
+        else
+            face_wall_source[f] = Int32(0)
+        end
+    end
+end
+
+"""
+    attach_wall_ghost_sources(mesh, prep) -> CompactVoronoiMesh
+
+Resolve the clip-time wall-ghost codes carried in `face_neighbor` of solid-wall
+faces (`-k` for a ghost site `k` in the combined site array, or `-i` for the cell's
+own mirror self-clip) into the fluid generator whose mirror ghost bounds each face,
+stored as `face_wall_source` (`0` for planar SDF and domain walls), and restore
+`face_neighbor == 0` on every boundary face.
+"""
+function attach_wall_ghost_sources(mesh::CompactVoronoiMesh, prep)
+    n_faces = Int(mesh.graph.n_faces)
+    n_faces == 0 && return mesh
+    backend = KernelAbstractions.get_backend(mesh.volume)
+    face_wall_source = allocate_device(backend, Int32, n_faces)
+    split_wall_ghost_sources_kernel!(backend)(
+        face_wall_source,
+        mesh.graph.face_neighbor,
+        mesh.graph.face_tag,
+        prep.ghost_source,
+        prep.n_fluid;
+        ndrange = n_faces,
+    )
+    return CompactVoronoiMesh(
+        mesh.n_cells, mesh.graph, mesh.face_plane_d, mesh.volume,
+        mesh.centroid_x, mesh.centroid_y, mesh.centroid_z,
+        mesh.cell_scale, mesh.max_radius_sq, face_wall_source,
+    )
 end
 
 @kernel function count_owned_faces_chunk_kernel!(
@@ -880,7 +953,7 @@ function build_voronoi_compact(
     if nb == 0 || n_fluid == 0
         g_empty = empty_face_graph(backend, 0)
         z = zeros_device(backend, Float64, 0)
-        return CompactVoronoiMesh(Int32(0), g_empty, z, z, z, z, z, z)
+        return CompactVoronoiMesh(Int32(0), g_empty, z, z, z, z, z, z, z)
     end
 
     idx_mode = resolve_voronoi_spatial_index(spatial_index)
@@ -899,17 +972,55 @@ function build_voronoi_compact(
     )
 
     if clip_mode === :kokkos
-        mesh = build_voronoi_compact_kokkos(
-            backend,
-            prep,
-            nb,
-            domain,
-            sdf;
-            max_planes = max_planes,
-            max_vertices = max_vertices,
-            extract_graph = extract_graph,
-            face_capacity_override = face_capacity_override,
-        )
+        mesh = try
+            build_voronoi_compact_kokkos(
+                backend,
+                prep,
+                nb,
+                domain,
+                sdf;
+                max_planes = max_planes,
+                max_vertices = max_vertices,
+                extract_graph = extract_graph,
+                face_capacity_override = face_capacity_override,
+            )
+        catch err
+            err isa VoronoiCellCapacityError || rethrow()
+            can_raise_capacity = (err.status == 1 && Int(max_planes) < Int(MAX_CLIPPER_PLANES)) ||
+                (err.status == 2 && Int(max_vertices) < Int(MAX_CLIPPER_VERTICES))
+            can_raise_capacity || rethrow()
+            nothing
+        end
+        if mesh === nothing
+            free_voronoi_search_index!(prep.index)
+            if prep.owned_all_sites
+                free_device_array!(prep.all_x)
+                free_device_array!(prep.all_y)
+                free_device_array!(prep.all_z)
+            end
+            larger_planes = min(2 * Int(max_planes), Int(MAX_CLIPPER_PLANES))
+            larger_vertices = min(2 * Int(max_vertices), Int(MAX_CLIPPER_VERTICES))
+            @info "Voronoi cell overflowed the Kokkos clipper capacity (max_planes=$max_planes, max_vertices=$max_vertices); rebuilding with the Julia clipper at max_planes=$larger_planes, max_vertices=$larger_vertices." maxlog = 20
+            return build_voronoi_compact(
+                backend, gen_x, gen_y, gen_z, domain;
+                n_build = n_build,
+                sdf = sdf,
+                mirror_band = mirror_band,
+                target_per_cell = target_per_cell,
+                ambient_x = ambient_x,
+                ambient_y = ambient_y,
+                ambient_z = ambient_z,
+                init_radius = init_radius,
+                max_planes = larger_planes,
+                max_vertices = larger_vertices,
+                chunk_size = chunk_size,
+                extract_graph = extract_graph,
+                spatial_index = spatial_index,
+                clipper_backend = :julia,
+                face_capacity_override = face_capacity_override,
+            )
+        end
+        mesh = attach_wall_ghost_sources(mesh, prep)
         free_voronoi_search_index!(prep.index)
         if prep.owned_all_sites
             free_device_array!(prep.all_x)
@@ -961,8 +1072,7 @@ function build_voronoi_compact(
             m,
         )
 
-        max_status = Int(maximum(abs.(view(status_c, 1:m))))
-        max_status == 0 || error("Chunked Voronoi construction reported non-zero status code ($max_status) in chunk [$c0:$c1].")
+        check_voronoi_status_codes(view(status_c, 1:m), "Chunked Voronoi construction in chunk [$c0:$c1]"; cell_offset = cell_off)
 
         compute_polyhedron_metrics!(metrics_c, ws_c, gen_x, gen_y, gen_z; cell_offset = cell_off, n_cells = m)
 
@@ -1113,7 +1223,7 @@ function build_voronoi_compact(
     free_device_array!(face_inc_counts)
     free_device_array!(face_inc_ends)
 
-    return CompactVoronoiMesh(
+    mesh = CompactVoronoiMesh(
         Int32(nb),
         graph,
         face_plane_d,
@@ -1124,4 +1234,5 @@ function build_voronoi_compact(
         cscale,
         rmax2,
     )
+    return attach_wall_ghost_sources(mesh, prep)
 end

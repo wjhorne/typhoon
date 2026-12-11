@@ -1,4 +1,13 @@
 """
+    hllc_lm_low_mach_weight(ma_loc, ma_limit)
+
+HLLC-LM low-Mach pressure-dissipation weight `phi = sin(min(1, ma_loc / ma_limit) * pi / 2)`;
+`ma_limit = 0` returns `1` (unmodified HLLC).
+"""
+@inline hllc_lm_low_mach_weight(ma_loc::Float64, ma_limit::Float64) =
+    ma_limit > 0.0 ? sin(min(1.0, ma_loc / ma_limit) * (0.5 * pi)) : 1.0
+
+"""
     hllc_lm_flux(rhoL, uL, vL, wL, pL, rhoR, uR, vR, wR, pR, nx, ny, nz, wn, gamma, ma_limit)
 
 Evaluate the 3D moving-frame low-Mach-consistent HLLC-LM numerical flux
@@ -16,6 +25,45 @@ Properties:
 - Passing `ma_limit = 0.0` recovers unmodified moving-frame HLLC for diagnostics.
 """
 @inline function hllc_lm_flux(
+    rhoL::Float64,
+    uL::Float64,
+    vL::Float64,
+    wL::Float64,
+    pL::Float64,
+    rhoR::Float64,
+    uR::Float64,
+    vR::Float64,
+    wR::Float64,
+    pR::Float64,
+    nx::Float64,
+    ny::Float64,
+    nz::Float64,
+    wn::Float64,
+    gamma::Float64,
+    ma_limit::Float64,
+)
+    f_rho, f_rhou, f_rhov, f_rhow, f_rhoE, p_star_lm, _, _, _ = hllc_lm_flux_with_low_mach_data(
+        rhoL, uL, vL, wL, pL,
+        rhoR, uR, vR, wR, pR,
+        nx, ny, nz, wn,
+        gamma, ma_limit,
+    )
+    return (f_rho, f_rhou, f_rhov, f_rhow, f_rhoE, p_star_lm)
+end
+
+"""
+    hllc_lm_flux_with_low_mach_data(rhoL, uL, vL, wL, pL, rhoR, uR, vR, wR, pR, nx, ny, nz, wn, gamma, ma_limit)
+
+Same flux as `hllc_lm_flux`, additionally returning the data needed to re-weight the
+low-Mach pressure dissipation after the fact as a 9-tuple
+`(f_rho, f_rhou, f_rhov, f_rhow, f_rhoE, p_star_lm, pstar_dissipation, ma_loc, energy_pstar_factor)`:
+- `pstar_dissipation = p*_LM - (p_L + p_R)/2 = phi * (p*_HLLC - p_avg)`, zero on supersonic faces,
+- `ma_loc`, the local Mach number entering `phi = sin(min(1, ma_loc / ma_limit) * pi / 2)`,
+- `energy_pstar_factor = dF_rhoE / dp*_LM = un_s * S_K / (S_K - S*)` for the upwind star side `K`.
+Rescaling `phi -> phi'` changes the momentum flux by `(phi'/phi - 1) * pstar_dissipation * n` and the
+energy flux by `(phi'/phi - 1) * pstar_dissipation * energy_pstar_factor`, and nothing else.
+"""
+@inline function hllc_lm_flux_with_low_mach_data(
     rhoL::Float64,
     uL::Float64,
     vL::Float64,
@@ -72,6 +120,9 @@ Properties:
             f_rho * wL + pL * nz,
             rhoL * EL * qL + pL * unL,
             pL,
+            0.0,
+            0.0,
+            0.0,
         )
     end
 
@@ -84,6 +135,9 @@ Properties:
             f_rho * wR + pR * nz,
             rhoR * ER * qR + pR * unR,
             pR,
+            0.0,
+            0.0,
+            0.0,
         )
     end
 
@@ -100,7 +154,7 @@ Properties:
     ma_star = abs(S_star) / min(cL, cR)
     ma_loc = max(max(maL, maR), ma_star)
 
-    phi = ma_limit > 0.0 ? sin(min(1.0, ma_loc / ma_limit) * (0.5 * pi)) : 1.0
+    phi = hllc_lm_low_mach_weight(ma_loc, ma_limit)
     p_avg = 0.5 * (pL + pR)
     p_star_lm = p_avg + phi * (p_star_hllc - p_avg)
 
@@ -122,6 +176,9 @@ Properties:
             f_rho * w_s + p_star_lm * nz,
             S_star * rhoE_s + p_star_lm * un_s,
             p_star_lm,
+            p_star_lm - p_avg,
+            ma_loc,
+            un_s * SL * inv_dL,
         )
     else
         inv_dR = 1.0 / (SR - S_star)
@@ -139,6 +196,9 @@ Properties:
             f_rho * w_s + p_star_lm * nz,
             S_star * rhoE_s + p_star_lm * un_s,
             p_star_lm,
+            p_star_lm - p_avg,
+            ma_loc,
+            un_s * SR * inv_dR,
         )
     end
 end

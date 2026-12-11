@@ -1507,6 +1507,7 @@ function advance_distributed_explicit_fv_step!(
     if n_faces > 0
         compute_explicit_face_fluxes_kernel!(backend)(
             ws.flux_rho, ws.flux_rhou, ws.flux_rhov, ws.flux_rhow, ws.flux_rhoE, ws.face_p_fast,
+            ws.face_pstar_dissipation, ws.face_ma_loc, ws.face_energy_pstar_factor,
             ws.prim.rho, ws.prim.u, ws.prim.v, ws.prim.w, ws.prim.p, ws.prim.T,
             ws.grads.drho_dx, ws.grads.drho_dy, ws.grads.drho_dz,
             ws.grads.du_dx, ws.grads.du_dy, ws.grads.du_dz,
@@ -1673,6 +1674,7 @@ function advance_distributed_imex_step!(
             ws.psi_shock;
             ndrange = n_faces,
         )
+        blend_implicit_low_mach_dissipation!(ws, graph, config)
         damp_implicit_wall_acoustic_flux_kernel!(backend)(
             ws.fv_ws.flux_rhou,
             ws.fv_ws.flux_rhov,
@@ -1754,6 +1756,23 @@ function advance_distributed_imex_step!(
             config.fv.wall_bc,
             dt,
             t;
+            ndrange = n_faces,
+        )
+        apply_implicit_rhie_chow_coupling_kernel!(backend)(
+            ws.face_dm_star, ws.face_weight, ws.face_pressure_coupling,
+            ws.theta,
+            ws.face_h_tilde, ws.face_u_tilde, ws.face_v_tilde, ws.face_w_tilde,
+            ws.prim_star.rho, ws.prim_star.c,
+            ws.fv_ws.prim.p,
+            ws.fv_ws.grads.dp_dx, ws.fv_ws.grads.dp_dy, ws.fv_ws.grads.dp_dz,
+            mesh.gen_x, mesh.gen_y, mesh.gen_z,
+            mesh.centroid_x, mesh.centroid_y, mesh.centroid_z,
+            graph.face_owner, graph.face_neighbor, graph.face_tag,
+            graph.face_area, graph.face_nx, graph.face_ny, graph.face_nz,
+            wn_arr, mesh.face_dist,
+            config.fv.eos.mu, config.fv.ma_limit,
+            config.rhie_chow_coeff, config.rhie_chow_mach_floor,
+            dt, config.rhie_chow_time_scale == :acoustic;
             ndrange = n_faces,
         )
     end
@@ -1863,7 +1882,7 @@ function advance_distributed_imex_step!(
             ws.prim_star.c,
             graph.face_owner, graph.face_neighbor, graph.face_tag,
             graph.face_area, graph.face_nx, graph.face_ny, graph.face_nz,
-            wn_arr, mesh.face_dist, config.fv.wall_bc, dt;
+            wn_arr, ws.face_pressure_coupling, config.fv.wall_bc, dt;
             ndrange = n_faces,
         )
     end
@@ -2048,12 +2067,23 @@ function build_distributed_moving_voronoi_step(
             disp_x,
             disp_y,
             disp_z,
+            mesh_mid.gen_x,
+            mesh_mid.gen_y,
+            mesh_mid.gen_z,
+            mesh_mid.gen_x,
+            mesh_mid.gen_y,
+            mesh_mid.gen_z,
+            graph_mid.cell_face_offsets,
+            graph_mid.cell_face_ids,
+            zeros_device(backend, Int32, n_faces),
             dt,
             sdf_start,
             sdf_mid,
             sdf_end,
             false,
-            0.0, 0.0, 0.0;
+            0.0, 0.0, 0.0,
+            wall_ghost_periodicity(domain)...,
+            false;
             ndrange = n_faces,
         )
     end

@@ -1,4 +1,5 @@
 using Test
+using Logging
 using Random
 using CUDA
 using Typhoon
@@ -234,6 +235,32 @@ function compare_voronoi_parity(
     return (vol = vol_l, cx = cx_l, cy = cy_l, cz = cz_l, n_faces = Int(graph_l.n_faces))
 end
 
+"""
+    build_thin_plate_cloud(; h=0.025, plate_radius=0.008, wall_margin=0.6, seed=7)
+
+Jittered lattice around a rounded plate thinner than one cell spacing `h`, with
+generators kept at least `wall_margin * h` off the surface so most near-wall
+cells sit beyond the plate's mirror-ghost cutoff (`0.75 * plate_radius`).
+"""
+function build_thin_plate_cloud(; h = 0.025, plate_radius = 0.008, wall_margin = 0.6, seed = 7)
+    rng = MersenneTwister(seed)
+    plate = RoundedPlateObstacleSDF(0.30, 0.07, plate_radius)
+    xs = Float64[]
+    ys = Float64[]
+    zs = Float64[]
+    for x in -0.42:h:0.42, y in -0.20:h:0.20, z in -0.15:h:0.15
+        px = x + 0.35 * h * (rand(rng) - 0.5)
+        py = y + 0.35 * h * (rand(rng) - 0.5)
+        pz = z + 0.35 * h * (rand(rng) - 0.5)
+        phi, _, _, _ = eval_sdf(plate, px, py, pz)
+        phi > wall_margin * h || continue
+        push!(xs, px)
+        push!(ys, py)
+        push!(zs, pz)
+    end
+    return plate, xs, ys, zs
+end
+
 function build_graded_100_to_1_cloud()
     xs = Float64[]
     ys = Float64[]
@@ -417,14 +444,22 @@ end
             sdf = sphere_100, mirror_band = 0.035, chunk_size = 128,
         )
 
+        plate_thin, gxp, gyp, gzp = build_thin_plate_cloud()
+        dom_plate = closed_box_domain(-0.45, 0.45, -0.225, 0.225, -0.165, 0.165)
+        res_plate = compare_voronoi_parity(
+            backend, gxp, gyp, gzp, dom_plate;
+            sdf = plate_thin, mirror_band = 3.5 * 0.025, chunk_size = 2048,
+        )
+
         if backend isa CPU
+            cpu_results["plate"] = res_plate
             cpu_results["per"] = res_per
             cpu_results["slab"] = res_slab
             cpu_results["sph"] = res_sph
             cpu_results["ub"] = res_ub
             cpu_results["g100"] = res_100
         else
-            for (label, gpu_res) in (("per", res_per), ("slab", res_slab), ("sph", res_sph), ("ub", res_ub), ("g100", res_100))
+            for (label, gpu_res) in (("per", res_per), ("slab", res_slab), ("sph", res_sph), ("ub", res_ub), ("g100", res_100), ("plate", res_plate))
                 ref = cpu_results[label]
                 @test gpu_res.n_faces == ref.n_faces
                 @test maximum(abs.(gpu_res.vol .- ref.vol)) / max(maximum(ref.vol), 1.0e-30) < 1.0e-13
@@ -432,6 +467,23 @@ end
                 @test maximum(abs.(gpu_res.cy .- ref.cy)) < 1.0e-13
                 @test maximum(abs.(gpu_res.cz .- ref.cz)) < 1.0e-13
             end
+        end
+    end
+
+    @testset "Thin curved body keeps the LBVH clipping plane budget near the final face count ($(nameof(typeof(backend))))" for backend in m10_test_backends()
+        plate_thin, gxp, gyp, gzp = build_thin_plate_cloud()
+        dom_plate = closed_box_domain(-0.45, 0.45, -0.225, 0.225, -0.165, 0.165)
+        clipper_backends = kokkos_clipper_available(backend) ? (:julia, :kokkos) : (:julia,)
+        for clipper in clipper_backends
+            mesh = @test_logs min_level = Logging.Info build_voronoi_compact(
+                backend, to_device(backend, gxp), to_device(backend, gyp), to_device(backend, gzp), dom_plate;
+                sdf = plate_thin, mirror_band = 3.5 * 0.025,
+                max_planes = 32, max_vertices = 192,
+                extract_graph = true, spatial_index = :lbvh, clipper_backend = clipper,
+            )
+            face_counts = diff(to_host(mesh.graph.cell_face_offsets))
+            @test maximum(face_counts) <= 27
+            @test sum(to_host(mesh.volume)) > 0.0
         end
     end
 end

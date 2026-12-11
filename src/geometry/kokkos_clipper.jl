@@ -8,6 +8,7 @@ const KOKKOS_SDF_CYLINDER_DUCT = Int32(3)
 const KOKKOS_SDF_CYLINDER_OBSTACLE = Int32(4)
 const KOKKOS_SDF_CAPSULE = Int32(5)
 const KOKKOS_SDF_STADIUM = Int32(6)
+const KOKKOS_SDF_ROUNDED_PLATE = Int32(7)
 
 struct KokkosSDFPrimitive
     kind::Int32
@@ -443,6 +444,23 @@ end
 
 function flatten_sdf_primitives!(
     out::Vector{KokkosSDFPrimitive},
+    s::RoundedPlateObstacleSDF,
+    has_xform::Bool,
+    tx::Float64,
+    ty::Float64,
+    tz::Float64,
+    q::Quaternion64,
+)
+    push!(out, KokkosSDFPrimitive(
+        KOKKOS_SDF_ROUNDED_PLATE, has_xform ? Int32(1) : Int32(0),
+        s.half_length, s.half_width, s.radius, 0.0, 0.0, 0.0, 0.0,
+        tx, ty, tz, q.w, q.x, q.y, q.z,
+    ))
+    return out
+end
+
+function flatten_sdf_primitives!(
+    out::Vector{KokkosSDFPrimitive},
     rb::RigidBodySDF,
     has_xform::Bool,
     tx::Float64,
@@ -774,13 +792,15 @@ function build_voronoi_compact_kokkos(
             )
         end
         rc == Int32(0) || error("typhoon_kokkos_clip_voronoi_compact failed with code $rc.")
-        max_status = Int(maximum(abs.(status)))
-        free_device_array!(status)
-        if backend isa CUDABackend
-            geom_bufs.portals_dev !== nothing && free_device_array!(geom_bufs.portals_dev)
-            geom_bufs.sdf_dev !== nothing && free_device_array!(geom_bufs.sdf_dev)
+        try
+            check_voronoi_status_codes(status, "Kokkos Voronoi construction")
+        finally
+            free_device_array!(status)
+            if backend isa CUDABackend
+                geom_bufs.portals_dev !== nothing && free_device_array!(geom_bufs.portals_dev)
+                geom_bufs.sdf_dev !== nothing && free_device_array!(geom_bufs.sdf_dev)
+            end
         end
-        max_status == 0 || error("Kokkos Voronoi construction reported non-zero status code ($max_status).")
         g_empty = empty_face_graph(backend, nb)
         return CompactVoronoiMesh(
             Int32(nb), g_empty, zeros_device(backend, Float64, 0),
@@ -867,8 +887,7 @@ function build_voronoi_compact_kokkos(
         end
         rc == Int32(0) || error("typhoon_kokkos_clip_voronoi_compact failed with code $rc.")
 
-        max_status = Int(maximum(abs.(status)))
-        max_status == 0 || error("Kokkos Voronoi construction reported non-zero status code ($max_status).")
+        check_voronoi_status_codes(status, "Kokkos Voronoi construction")
 
         total_faces = Int(Array(face_cursor)[1])
         if total_faces <= face_cap

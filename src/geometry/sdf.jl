@@ -332,6 +332,30 @@ struct StadiumObstacleSDF <: AbstractFluidSDF
 end
 
 """
+    RoundedPlateObstacleSDF(half_length, half_width, radius)
+
+Smooth 3D flat-plate obstacle centered at the origin: the zero-thickness
+rectangle `|x| <= half_length`, `|y| <= half_width` in the local `z = 0` plane,
+inflated by `radius` (thickness `2 * radius`, fully rounded edges and corners):
+`phi(x) = dist_to_rectangle(x) - radius > 0` in fluid. Used for thin lifting
+surfaces such as rotor blades (local `x` = span, `y` = chord, `z` = thickness).
+"""
+struct RoundedPlateObstacleSDF <: AbstractFluidSDF
+    half_length::Float64
+    half_width::Float64
+    radius::Float64
+    function RoundedPlateObstacleSDF(half_length::Real, half_width::Real, radius::Real)
+        hl = Float64(half_length)
+        hw = Float64(half_width)
+        r = Float64(radius)
+        hl >= 0.0 || error("RoundedPlateObstacleSDF requires half_length >= 0.0.")
+        hw >= 0.0 || error("RoundedPlateObstacleSDF requires half_width >= 0.0.")
+        r > 0.0 || error("RoundedPlateObstacleSDF requires radius > 0.0.")
+        return new(hl, hw, r)
+    end
+end
+
+"""
     RigidBodySDF(inner, cx, cy, cz, quat)
 
 Rigid-body transformed `AbstractFluidSDF` placing local obstacle `inner` at
@@ -752,6 +776,7 @@ end
 @inline is_planar_sdf(::CylinderObstacleSDF) = false
 @inline is_planar_sdf(::CapsuleObstacleSDF) = false
 @inline is_planar_sdf(::StadiumObstacleSDF) = false
+@inline is_planar_sdf(::RoundedPlateObstacleSDF) = false
 @inline is_planar_sdf(rb::RigidBodySDF) = is_planar_sdf(rb.inner)
 
 @inline count_curved_components(::EmptySDF) = Int32(0)
@@ -761,6 +786,7 @@ end
 @inline count_curved_components(::CylinderObstacleSDF) = Int32(1)
 @inline count_curved_components(::CapsuleObstacleSDF) = Int32(1)
 @inline count_curved_components(::StadiumObstacleSDF) = Int32(1)
+@inline count_curved_components(::RoundedPlateObstacleSDF) = Int32(1)
 @inline count_curved_components(rb::RigidBodySDF) = count_curved_components(rb.inner)
 @inline count_curved_components(c::CompositeSDF) = _count_curved_tuple(c.components)
 
@@ -851,6 +877,18 @@ end
     end
 end
 
+@inline function eval_sdf(s::RoundedPlateObstacleSDF, x::Float64, y::Float64, z::Float64)
+    dx = x - clamp(x, -s.half_length, s.half_length)
+    dy = y - clamp(y, -s.half_width, s.half_width)
+    r = sqrt(dx * dx + dy * dy + z * z)
+    if r > 1.0e-15
+        inv_r = 1.0 / r
+        return (r - s.radius, dx * inv_r, dy * inv_r, z * inv_r)
+    else
+        return (-s.radius, 0.0, 0.0, 1.0)
+    end
+end
+
 @inline function eval_sdf(rb::RigidBodySDF, x::Float64, y::Float64, z::Float64)
     lx, ly, lz = quat_inv_rotate_vec(rb.quat, x - rb.cx, y - rb.cy, z - rb.cz)
     phi, lgx, lgy, lgz = eval_sdf(rb.inner, lx, ly, lz)
@@ -887,6 +925,9 @@ end
     return min(band, 0.75 * s.radius)
 end
 @inline function mirror_cutoff(s::StadiumObstacleSDF, band::Float64)
+    return min(band, 0.75 * s.radius)
+end
+@inline function mirror_cutoff(s::RoundedPlateObstacleSDF, band::Float64)
     return min(band, 0.75 * s.radius)
 end
 @inline function mirror_cutoff(rb::RigidBodySDF, band::Float64)

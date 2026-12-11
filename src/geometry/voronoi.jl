@@ -197,6 +197,7 @@ end
     @Const(gen_z),
     @Const(ghost_counts),
     @Const(ghost_ends),
+    ghost_source,
     n_fluid::Int32,
     domain::AbstractDomain,
     sdf::AbstractFluidSDF,
@@ -212,8 +213,12 @@ end
         all_z[idx] = z
         gc = ghost_counts[idx]
         if gc > Int32(0)
-            start_pos = Int32(n_fluid) + Int32(ghost_ends[idx]) - gc + Int32(1)
+            first_ghost = Int32(ghost_ends[idx]) - gc + Int32(1)
+            start_pos = Int32(n_fluid) + first_ghost
             write_ghosts_for_sdf!(all_x, all_y, all_z, start_pos, sdf, sdf, domain, x, y, z, band)
+            for g in first_ghost:(first_ghost + gc - Int32(1))
+                ghost_source[g] = idx
+            end
         end
     end
 end
@@ -339,6 +344,7 @@ end
     full_sdf::AbstractFluidSDF,
     band::Float64,
     max_planes::Int32, max_vertices::Int32,
+    wall_source_code::Int32 = Int32(0),
 )
     ok, mx, my, mz = try_mirror_ghost(comp, full_sdf, xi, yi, zi, band)
     if !ok
@@ -357,7 +363,7 @@ end
         plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
         vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
         cell_idx, rx * inv_dist, ry * inv_dist, rz * inv_dist, -0.5 * dist,
-        Int32(0), FACE_SOLID_WALL, max_planes, max_vertices,
+        wall_source_code, FACE_SOLID_WALL, max_planes, max_vertices,
     )
 end
 
@@ -370,11 +376,12 @@ end
     full_sdf::AbstractFluidSDF,
     band::Float64,
     max_planes::Int32, max_vertices::Int32,
+    wall_source_code::Int32 = Int32(0),
 )
     return _clip_self_curved_tuple_cell!(
         plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
         vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
-        cell_idx, xi, yi, zi, c.components, full_sdf, band, max_planes, max_vertices,
+        cell_idx, xi, yi, zi, c.components, full_sdf, band, max_planes, max_vertices, wall_source_code,
     )
 end
 
@@ -387,6 +394,7 @@ end
     full_sdf::AbstractFluidSDF,
     band::Float64,
     max_planes::Int32, max_vertices::Int32,
+    wall_source_code::Int32 = Int32(0),
 )
     return Int32(0)
 end
@@ -400,11 +408,12 @@ end
     full_sdf::AbstractFluidSDF,
     band::Float64,
     max_planes::Int32, max_vertices::Int32,
+    wall_source_code::Int32 = Int32(0),
 )
     code = clip_self_curved_sdf_cell!(
         plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
         vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
-        cell_idx, xi, yi, zi, first(t), full_sdf, band, max_planes, max_vertices,
+        cell_idx, xi, yi, zi, first(t), full_sdf, band, max_planes, max_vertices, wall_source_code,
     )
     if code != Int32(0) || is_empty[cell_idx]
         return code
@@ -412,7 +421,7 @@ end
     return _clip_self_curved_tuple_cell!(
         plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
         vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
-        cell_idx, xi, yi, zi, Base.tail(t), full_sdf, band, max_planes, max_vertices,
+        cell_idx, xi, yi, zi, Base.tail(t), full_sdf, band, max_planes, max_vertices, wall_source_code,
     )
 end
 
@@ -458,6 +467,55 @@ end
 end
 
 const DEFAULT_VORONOI_CHUNK_SIZE = Int32(131072)
+
+"""
+    VoronoiCellCapacityError(status, cell)
+
+Thrown when at least one Voronoi cell needs more clipping planes (`status == 1`)
+or polyhedron vertices (`status == 2`) than the configured `max_planes` /
+`max_vertices` of the clipper. `cell` is the 1-based index of the first
+offending cell (0 when unknown). `build_voronoi_compact` catches it and retries
+the build with the Julia clipper at larger capacities while they remain below
+the hard bitmask limits `MAX_CLIPPER_PLANES` / `MAX_CLIPPER_VERTICES`.
+"""
+struct VoronoiCellCapacityError <: Exception
+    status::Int
+    cell::Int
+end
+
+VoronoiCellCapacityError(status::Integer) = VoronoiCellCapacityError(Int(status), 0)
+
+function Base.showerror(io::IO, e::VoronoiCellCapacityError)
+    limit = e.status == 1 ? "max_planes" : "max_vertices"
+    location = e.cell > 0 ? "Voronoi cell $(e.cell)" : "a Voronoi cell"
+    print(io, "VoronoiCellCapacityError: $location exceeded the clipper's $limit (status $(e.status)).")
+end
+
+"""
+    throw_voronoi_status_error(max_status, context; cell=0)
+
+Raise `VoronoiCellCapacityError` for capacity overflows (`1`, `2`) and a plain
+error for any other non-zero clipper status code.
+"""
+function throw_voronoi_status_error(max_status::Integer, context::AbstractString; cell::Integer = 0)
+    (max_status == 1 || max_status == 2) && throw(VoronoiCellCapacityError(Int(max_status), Int(cell)))
+    error("$context reported non-zero status code ($max_status)$(cell > 0 ? " at cell $cell" : "").")
+end
+
+"""
+    check_voronoi_status_codes(status_codes, context; cell_offset=0)
+
+Scan per-cell clipper status codes and raise through
+`throw_voronoi_status_error` when any is non-zero, reporting the first cell
+(shifted by `cell_offset`) that carries the largest code.
+"""
+function check_voronoi_status_codes(status_codes::AbstractVector{Int32}, context::AbstractString; cell_offset::Integer = 0)
+    max_status = Int(maximum(abs, status_codes; init = Int32(0)))
+    max_status == 0 && return nothing
+    host_codes = Array(status_codes)
+    first_cell = findfirst(code -> abs(code) == max_status, host_codes)
+    throw_voronoi_status_error(max_status, context; cell = Int(cell_offset) + something(first_cell, 0))
+end
 
 @inline function clip_voronoi_ring_pass!(
     plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
@@ -575,7 +633,7 @@ const DEFAULT_VORONOI_CHUNK_SIZE = Int32(131072)
                             nbr_id = Int32(0)
                             ftag = FACE_OPEN
                         elseif k > n_fluid
-                            nbr_id = Int32(0)
+                            nbr_id = -k
                             ftag = FACE_SOLID_WALL
                         elseif !is_zero_shift
                             nbr_id = k
@@ -713,6 +771,7 @@ end
                 plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
                 vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
                 local_idx, xi, yi, zi, sdf, sdf, mirror_band, max_planes, max_vertices,
+                -global_cell_idx,
             )
         end
 
@@ -936,6 +995,7 @@ function prepare_voronoi_sites_and_index(
 
     n_fluid_and_wall = n_fluid + n_ghosts
     n_total = n_fluid_and_wall + n_amb
+    ghost_source = allocate_device(backend, Int32, max(n_ghosts, 1))
 
     owned_all_sites = (n_ghosts > 0 || n_amb > 0)
     if owned_all_sites
@@ -952,6 +1012,7 @@ function prepare_voronoi_sites_and_index(
                 gen_z,
                 ghost_counts,
                 ghost_ends,
+                ghost_source,
                 Int32(n_fluid),
                 domain,
                 sdf,
@@ -1019,6 +1080,7 @@ function prepare_voronoi_sites_and_index(
         n_fluid_and_wall = Int32(n_fluid_and_wall),
         r_init = r_init,
         band = band,
+        ghost_source = ghost_source,
     )
 end
 

@@ -25,7 +25,7 @@ export init_bounding_boxes!, clip_batch_planes!, compute_polyhedron_metrics!
 export Quaternion64, quat_normalize, quat_from_axis_angle, quat_conj, quat_mul
 export quat_rotate_vec, quat_inv_rotate_vec, quat_slerp, quat_exp_step
 export AbstractFluidSDF, EmptySDF, PlaneSDF, SphereObstacleSDF, CylinderDuctSDF, CylinderObstacleSDF
-export CapsuleObstacleSDF, StadiumObstacleSDF, RigidBodySDF, CompositeSDF
+export CapsuleObstacleSDF, StadiumObstacleSDF, RoundedPlateObstacleSDF, RigidBodySDF, CompositeSDF
 export plane_sdf_from_point_normal, eval_sdf, count_curved_components
 export PortalPlane, portal_plane_from_point_normal, AbstractDomain, DomainBounds, UnboundedDomain
 export periodic_box_domain, closed_box_domain, extruded_slab_domain, duct_domain
@@ -35,7 +35,7 @@ export domain_lengths, domain_volume, point_inside_domain_and_sdf
 export morton_encode_3d, compute_morton_keys!, compute_morton_keys_bounds!, compute_morton_keys_fixed!, SpatialGrid, build_spatial_grid
 export MortonLBVH, build_morton_lbvh, free_lbvh!
 export kokkos_clipper_available
-export DEFAULT_VORONOI_CHUNK_SIZE, build_voronoi_cells!, CompactVoronoiMesh, build_voronoi_compact
+export DEFAULT_VORONOI_CHUNK_SIZE, build_voronoi_cells!, CompactVoronoiMesh, build_voronoi_compact, VoronoiCellCapacityError
 export FaceGraph, extract_face_graph, check_face_reciprocity, compute_csr_closure_residuals
 export compute_lloyd_velocity!, lloyd_relax_step!
 export PCGResult, PCGWorkspace, free_pcg_workspace!, solve_pcg!, solve_distributed_pcg!

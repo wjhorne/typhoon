@@ -689,7 +689,7 @@ end
             nbr_id = Int32(0)
             ftag = FACE_OPEN
         elseif k > n_fluid
-            nbr_id = Int32(0)
+            nbr_id = -k
             ftag = FACE_SOLID_WALL
         elseif !is_zero_shift
             nbr_id = k
@@ -1039,6 +1039,7 @@ end
                 plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
                 vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
                 local_idx, xi, yi, zi, sdf, sdf, mirror_band, max_planes, max_vertices,
+                -global_cell_idx,
             )
         end
 
@@ -1052,46 +1053,60 @@ end
         stack_dist = MVector{LBVH_TRAVERSAL_STACK_CAPACITY, Float64}(undef)
         my_leaf = inv_leaf[global_cell_idx]
 
-        has_wall_ghosts = n_fluid_and_wall > n_fluid
-        n_passes = has_wall_ghosts ? Int32(2) : Int32(1)
-        for pass_idx in Int32(1):n_passes
-            site_filter = has_wall_ghosts ? pass_idx : Int32(0)
-            needed_sq = 4.0 * rmax_sq * (1.0 + 1.0e-12)
-            if pass_idx == Int32(1)
-                d_seed_sq = lbvh_seed_radius_sq(
-                    sorted_indices, sorted_x, sorted_y, sorted_z,
-                    my_leaf, n_points, xi, yi, zi, n_fluid, n_fluid_and_wall, site_filter,
-                )
-                r_cap_sq = isfinite(d_seed_sq) ? min(needed_sq, 6.25 * d_seed_sq) : needed_sq
-            else
-                r_cap_sq = needed_sq
-            end
-            prev_cap_sq = 0.0
-            while true
-                skip_below = prev_cap_sq * (1.0 - 1.0e-12)
-                code, rmax_sq = clip_voronoi_lbvh_all_shifts!(
+        all_sites_filter = Int32(0)
+        needed_sq = 4.0 * rmax_sq * (1.0 + 1.0e-12)
+        d_seed_sq = lbvh_seed_radius_sq(
+            sorted_indices, sorted_x, sorted_y, sorted_z,
+            my_leaf, n_points, xi, yi, zi, n_fluid, n_fluid_and_wall, all_sites_filter,
+        )
+        r_cap_sq = isfinite(d_seed_sq) ? min(needed_sq, 6.25 * d_seed_sq) : needed_sq
+        if isfinite(d_seed_sq)
+            seed_lo = max(Int32(1), my_leaf - Int32(6))
+            seed_hi = min(n_points, my_leaf + Int32(6))
+            for seed_leaf in seed_lo:seed_hi
+                if seed_leaf == my_leaf
+                    continue
+                end
+                code, rmax_sq = clip_lbvh_leaf!(
                     plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
                     vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
                     sorted_indices, sorted_x, sorted_y, sorted_z,
-                    left_child, right_child,
-                    bbox_xmin, bbox_xmax, bbox_ymin, bbox_ymax, bbox_zmin, bbox_zmax,
-                    node_mask,
-                    stack_node, stack_dist,
-                    n_points, local_idx, global_cell_idx, xi, yi, zi, lx, ly, lz, domain,
-                    n_fluid, n_fluid_and_wall, site_filter, rmax_sq, r_cap_sq, skip_below,
-                    max_planes, max_vertices,
+                    local_idx, global_cell_idx, xi, yi, zi, true,
+                    n_fluid, n_fluid_and_wall, all_sites_filter, seed_leaf,
+                    rmax_sq, r_cap_sq, 0.0, max_planes, max_vertices,
                 )
                 if code != Int32(0) || is_empty[local_idx]
                     status_codes[local_idx] = code
                     return
                 end
-                needed_sq = 4.0 * rmax_sq * (1.0 + 1.0e-12)
-                if r_cap_sq >= needed_sq
-                    break
-                end
-                prev_cap_sq = r_cap_sq
-                r_cap_sq = min(needed_sq, max(4.0 * r_cap_sq, needed_sq * 1.0e-12))
             end
+            r_cap_sq = min(r_cap_sq, 4.0 * rmax_sq * (1.0 + 1.0e-12))
+        end
+        prev_cap_sq = 0.0
+        while true
+            skip_below = prev_cap_sq * (1.0 - 1.0e-12)
+            code, rmax_sq = clip_voronoi_lbvh_all_shifts!(
+                plane_nx, plane_ny, plane_nz, plane_d, plane_neighbor, plane_tag, n_planes,
+                vert_x, vert_y, vert_z, vert_p1, vert_p2, vert_p3, n_vertices, cell_scale, is_empty,
+                sorted_indices, sorted_x, sorted_y, sorted_z,
+                left_child, right_child,
+                bbox_xmin, bbox_xmax, bbox_ymin, bbox_ymax, bbox_zmin, bbox_zmax,
+                node_mask,
+                stack_node, stack_dist,
+                n_points, local_idx, global_cell_idx, xi, yi, zi, lx, ly, lz, domain,
+                n_fluid, n_fluid_and_wall, all_sites_filter, rmax_sq, r_cap_sq, skip_below,
+                max_planes, max_vertices,
+            )
+            if code != Int32(0) || is_empty[local_idx]
+                status_codes[local_idx] = code
+                return
+            end
+            needed_sq = 4.0 * rmax_sq * (1.0 + 1.0e-12)
+            if r_cap_sq >= needed_sq
+                break
+            end
+            prev_cap_sq = r_cap_sq
+            r_cap_sq = min(needed_sq, max(4.0 * r_cap_sq, needed_sq * 1.0e-12))
         end
 
         if !is_empty[local_idx]

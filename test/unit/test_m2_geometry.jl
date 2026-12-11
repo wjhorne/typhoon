@@ -81,6 +81,19 @@ function run_m2_unit_suite(backend)
         @test isapprox(phi_d, 0.75; atol = 1e-15)
         @test isapprox(dx, 0.0; atol = 1e-15) && isapprox(dy, 0.0; atol = 1e-15) && isapprox(dz, -1.0; atol = 1e-15)
 
+        plate = RoundedPlateObstacleSDF(0.4, 0.1, 0.02)
+        phi_face, fgx, fgy, fgz = eval_sdf(plate, 0.2, -0.05, 0.12)
+        @test isapprox(phi_face, 0.10; atol = 1e-15)
+        @test fgx == 0.0 && fgy == 0.0 && isapprox(fgz, 1.0; atol = 1e-15)
+        phi_corner, cgx, cgy, cgz = eval_sdf(plate, 0.43, 0.14, 0.0)
+        @test isapprox(phi_corner, 0.03; atol = 1e-14)
+        @test isapprox(cgx, 0.6; atol = 1e-14) && isapprox(cgy, 0.8; atol = 1e-14) && cgz == 0.0
+        @test eval_sdf(plate, 0.0, 0.0, 0.0)[1] == -0.02
+        @test count_curved_components(plate) == Int32(1)
+        @test Typhoon.mirror_cutoff(plate, 1.0) == 0.75 * 0.02
+        plate_mid = Typhoon.interpolate_sdf(plate, RoundedPlateObstacleSDF(0.6, 0.3, 0.04), 0.5)
+        @test plate_mid.half_length == 0.5 && plate_mid.half_width == 0.2 && plate_mid.radius == 0.03
+
         comp = CompositeSDF(plane, sph)
         @test count_curved_components(comp) == Int32(1)
         phi_c, _, _, _ = eval_sdf(comp, 0.7, 0.0, 0.0)

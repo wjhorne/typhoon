@@ -5,6 +5,8 @@ const FACE_OPEN = UInt8(3)
 
 const DEFAULT_MAX_PLANES = Int32(64)
 const DEFAULT_MAX_VERTICES = Int32(192)
+const MAX_CLIPPER_PLANES = Int32(64)
+const MAX_CLIPPER_VERTICES = Int32(256)
 
 """
     PolyhedronWorkspace{MaxP, MaxV, AF, AI, AU}
@@ -62,8 +64,8 @@ function PolyhedronWorkspace(
     nc = Int32(n_cells)
     mp = Int32(max_planes)
     mv = Int32(max_vertices)
-    mp <= 64 || error("max_planes must be <= 64 for single-register plane bitmasks.")
-    mv <= 256 || error("max_vertices must be <= 256 for four-register vertex bitmasks.")
+    mp <= MAX_CLIPPER_PLANES || error("max_planes must be <= $MAX_CLIPPER_PLANES for single-register plane bitmasks.")
+    mv <= MAX_CLIPPER_VERTICES || error("max_vertices must be <= $MAX_CLIPPER_VERTICES for four-register vertex bitmasks.")
 
     return PolyhedronWorkspace{Int(mp), Int(mv), typeof(zeros_device(backend, Float64, nc, mp)), typeof(zeros_device(backend, Int32, nc, mp)), typeof(zeros_device(backend, UInt8, nc, mp)), typeof(zeros_device(backend, Int32, nc)), typeof(zeros_device(backend, Float64, nc)), typeof(zeros_device(backend, Bool, nc))}(
         nc,

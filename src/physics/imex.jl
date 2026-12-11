@@ -24,6 +24,21 @@ Fields:
 - `picard_iters`: number of optional nonlinear Picard residual sub-iterations `R_NL` (default `0`)
 - `pcg_rtol`, `pcg_atol`, `pcg_max_iters`: stopping tolerances for the on-device Jacobi-PCG Helmholtz solve
 - `cfl_conv`, `cfl_exp`: convective and shock-face explicit acoustic CFL limits for `compute_imex_dt`
+- `ma_limit_implicit`: HLLC-LM low-Mach cutoff used for the implicit share of each interior face.
+  The explicit Stage A star-pressure dissipation is evaluated with
+  `phi_eff = (1 - theta_f) * phi(Ma / fv.ma_limit) + theta_f * phi(Ma / ma_limit_implicit)`, so
+  faces with resolved acoustics keep standard HLLC-LM while implicit faces carry dissipation at
+  the advective speed `phi c ~ (pi/2) |u| / ma_limit_implicit` (default `1.0`)
+- `pressure_dissipation_cfl`: explicit stability bound on `phi_eff * c * dt / d` for that
+  dissipation, enforced by `compute_imex_dt` (default `0.8`)
+- `rhie_chow_coeff`: scale of the implicit Rhie-Chow pressure dissipation carried by the
+  implicit share `theta_f` of each interior face mass flux (default `1.0`, `0.0` disables)
+- `rhie_chow_time_scale`: `:acoustic` uses `tau = min(L / (2 c), dt_stage)`, which equals the
+  HLLC mass-flux dissipation time where faces start blending implicit (`c dt / d = 0.5`) and is
+  independent of `dt` on fully implicit faces; `:convective` uses
+  `tau = L / max(|u - w|, phi c, 2 nu / L, mach_floor c)` (default `:acoustic`)
+- `rhie_chow_mach_floor`: lower bound on the convective Rhie-Chow velocity scale as a fraction
+  of the sound speed (default `1.0e-3`)
 """
 struct IMEXConfig{
     L <: AbstractSlopeLimiter,
@@ -46,6 +61,11 @@ struct IMEXConfig{
     cfl_exp::Float64
     preconditioner::Symbol
     amg_config::AMGConfig
+    ma_limit_implicit::Float64
+    pressure_dissipation_cfl::Float64
+    rhie_chow_coeff::Float64
+    rhie_chow_time_scale::Symbol
+    rhie_chow_mach_floor::Float64
 end
 
 function IMEXConfig(
@@ -64,6 +84,11 @@ function IMEXConfig(
     cfl_exp::Float64 = 0.4,
     preconditioner::Symbol = :auto,
     amg_config::AMGConfig = AMGConfig(),
+    ma_limit_implicit::Float64 = 1.0,
+    pressure_dissipation_cfl::Float64 = 0.8,
+    rhie_chow_coeff::Float64 = 1.0,
+    rhie_chow_time_scale::Symbol = :acoustic,
+    rhie_chow_mach_floor::Float64 = 1.0e-3,
 )
     cfl_stiff_hi > cfl_stiff_lo || error("IMEXConfig requires cfl_stiff_hi > cfl_stiff_lo.")
     sigma_p_hi > sigma_p_lo || error("IMEXConfig requires sigma_p_hi > sigma_p_lo.")
@@ -75,6 +100,12 @@ function IMEXConfig(
     cfl_exp > 0.0 || error("IMEXConfig requires cfl_exp > 0.0.")
     preconditioner in (:auto, :amg, :jacobi) ||
         error("IMEXConfig requires preconditioner in (:auto, :amg, :jacobi).")
+    ma_limit_implicit >= 0.0 || error("IMEXConfig requires ma_limit_implicit >= 0.0.")
+    pressure_dissipation_cfl > 0.0 || error("IMEXConfig requires pressure_dissipation_cfl > 0.0.")
+    rhie_chow_coeff >= 0.0 || error("IMEXConfig requires rhie_chow_coeff >= 0.0.")
+    rhie_chow_time_scale in (:acoustic, :convective) ||
+        error("IMEXConfig requires rhie_chow_time_scale in (:acoustic, :convective).")
+    rhie_chow_mach_floor > 0.0 || error("IMEXConfig requires rhie_chow_mach_floor > 0.0.")
     return IMEXConfig(
         fv,
         cfl_stiff_lo,
@@ -91,6 +122,11 @@ function IMEXConfig(
         cfl_exp,
         preconditioner,
         amg_config,
+        ma_limit_implicit,
+        pressure_dissipation_cfl,
+        rhie_chow_coeff,
+        rhie_chow_time_scale,
+        rhie_chow_mach_floor,
     )
 end
 
@@ -145,7 +181,9 @@ mutable struct IMEXWorkspace{VF <: AbstractVector{Float64}}
     face_dm_star::VF
     face_dm::VF
     face_weight::VF
+    face_pressure_coupling::VF
     face_inv_dt::VF
+    face_pdiss_inv_dt::VF
     corr_rho::VF
     corr_rhou::VF
     corr_rhov::VF
@@ -171,6 +209,8 @@ function IMEXWorkspace(backend, n_cells::Integer, n_faces::Integer)
         zeros_device(backend, Float64, nc),
         zeros_device(backend, Float64, nc),
         zeros_device(backend, Float64, nc),
+        zeros_device(backend, Float64, nf),
+        zeros_device(backend, Float64, nf),
         zeros_device(backend, Float64, nf),
         zeros_device(backend, Float64, nf),
         zeros_device(backend, Float64, nf),
@@ -230,7 +270,9 @@ function ensure_imex_workspace!(
         ws.face_dm_star = zeros_device(backend, Float64, nf)
         ws.face_dm = zeros_device(backend, Float64, nf)
         ws.face_weight = zeros_device(backend, Float64, nf)
+        ws.face_pressure_coupling = zeros_device(backend, Float64, nf)
         ws.face_inv_dt = zeros_device(backend, Float64, nf)
+        ws.face_pdiss_inv_dt = zeros_device(backend, Float64, nf)
         ws.corr_rho = zeros_device(backend, Float64, nf)
         ws.corr_rhou = zeros_device(backend, Float64, nf)
         ws.corr_rhov = zeros_device(backend, Float64, nf)
@@ -738,7 +780,35 @@ function compute_imex_dt(
         end
     end
 
-    return min(dt_max, min(dt_conv, dt_shock))
+    dt_pressure_dissipation = Inf
+    if n_faces > 0
+        compute_pressure_dissipation_inv_dt_kernel!(backend)(
+            ws.face_pdiss_inv_dt,
+            ws.fv_ws.prim.u,
+            ws.fv_ws.prim.v,
+            ws.fv_ws.prim.w,
+            ws.fv_ws.prim.c,
+            ws.theta,
+            graph.face_owner,
+            graph.face_neighbor,
+            graph.face_tag,
+            graph.face_nx,
+            graph.face_ny,
+            graph.face_nz,
+            step.face_wn,
+            step.face_dist,
+            config.fv.ma_limit,
+            config.ma_limit_implicit;
+            ndrange = n_faces,
+        )
+        synchronize_backend(backend)
+        max_pdiss_rate = Float64(maximum(view(ws.face_pdiss_inv_dt, 1:n_faces)))
+        if max_pdiss_rate > 0.0
+            dt_pressure_dissipation = config.pressure_dissipation_cfl / max_pdiss_rate
+        end
+    end
+
+    return min(dt_max, min(dt_conv, min(dt_shock, dt_pressure_dissipation)))
 end
 
 @kernel function assemble_imex_face_terms_kernel!(
@@ -865,6 +935,87 @@ end
             face_H_tilde[f] = 0.0
             face_dm_star[f] = 0.0
             face_weight[f] = 0.0
+        end
+    end
+end
+
+@kernel function apply_implicit_rhie_chow_coupling_kernel!(
+    face_dm_star,
+    face_weight,
+    face_pressure_coupling,
+    @Const(theta),
+    @Const(face_h_tilde),
+    @Const(face_u_tilde),
+    @Const(face_v_tilde),
+    @Const(face_w_tilde),
+    @Const(rho_star),
+    @Const(c_star),
+    @Const(p_lagged),
+    @Const(dp_dx),
+    @Const(dp_dy),
+    @Const(dp_dz),
+    @Const(gen_x),
+    @Const(gen_y),
+    @Const(gen_z),
+    @Const(centroid_x),
+    @Const(centroid_y),
+    @Const(centroid_z),
+    @Const(face_owner),
+    @Const(face_neighbor),
+    @Const(face_tag),
+    @Const(face_area),
+    @Const(face_nx),
+    @Const(face_ny),
+    @Const(face_nz),
+    @Const(face_wn),
+    @Const(face_dist),
+    mu::Float64,
+    ma_limit::Float64,
+    rhie_chow_coeff::Float64,
+    rhie_chow_mach_floor::Float64,
+    dt::Float64,
+    use_acoustic_rc_time::Bool,
+)
+    f = Int32(@index(Global))
+    @inbounds begin
+        o = face_owner[f]
+        nb = face_neighbor[f]
+        tag = face_tag[f]
+        df = max(face_dist[f], 1.0e-15)
+        if (tag == FACE_INTERIOR || tag == FACE_PERIODIC) && nb > Int32(0) && o != nb
+            nx = face_nx[f]
+            ny = face_ny[f]
+            nz = face_nz[f]
+            dx_on = df * nx + (centroid_x[nb] - gen_x[nb]) - (centroid_x[o] - gen_x[o])
+            dy_on = df * ny + (centroid_y[nb] - gen_y[nb]) - (centroid_y[o] - gen_y[o])
+            dz_on = df * nz + (centroid_z[nb] - gen_z[nb]) - (centroid_z[o] - gen_z[o])
+            centroid_span = max(sqrt(dx_on * dx_on + dy_on * dy_on + dz_on * dz_on), 1.0e-15)
+
+            wn = face_wn[f]
+            rel_u = face_u_tilde[f] - wn * nx
+            rel_v = face_v_tilde[f] - wn * ny
+            rel_w = face_w_tilde[f] - wn * nz
+            rel_speed = sqrt(rel_u * rel_u + rel_v * rel_v + rel_w * rel_w)
+            c_f = max(0.5 * (c_star[o] + c_star[nb]), 1.0e-30)
+            rho_f = max(0.5 * (rho_star[o] + rho_star[nb]), 1.0e-30)
+            low_mach_weight = ma_limit > 0.0 ? sin(min(1.0, rel_speed / (c_f * ma_limit)) * (0.5 * pi)) : 1.0
+            viscous_speed = 2.0 * mu / (rho_f * centroid_span)
+            coupling_speed = max(max(rel_speed, low_mach_weight * c_f), max(viscous_speed, rhie_chow_mach_floor * c_f))
+            tau_rc = rhie_chow_coeff * centroid_span / coupling_speed
+            if use_acoustic_rc_time
+                tau_rc = rhie_chow_coeff * min(centroid_span / (2.0 * c_f), dt)
+            end
+
+            compact_minus_wide_dp = (p_lagged[nb] - p_lagged[o]) -
+                0.5 * ((dp_dx[o] + dp_dx[nb]) * dx_on + (dp_dy[o] + dp_dy[nb]) * dy_on + (dp_dz[o] + dp_dz[nb]) * dz_on)
+            compact_coupling = tau_rc / centroid_span
+            pressure_coupling = dt / df + compact_coupling
+
+            face_dm_star[f] -= compact_coupling * compact_minus_wide_dp
+            face_weight[f] = theta[f] * face_h_tilde[f] * face_area[f] * pressure_coupling / dt
+            face_pressure_coupling[f] = pressure_coupling
+        else
+            face_pressure_coupling[f] = dt / df
         end
     end
 end
@@ -1007,7 +1158,7 @@ end
     @Const(face_ny),
     @Const(face_nz),
     @Const(face_wn),
-    @Const(face_dist),
+    @Const(face_pressure_coupling),
     wall_bc::AbstractWallBC,
     dt::Float64,
 )
@@ -1021,7 +1172,6 @@ end
         ny = face_ny[f]
         nz = face_nz[f]
         wn = face_wn[f]
-        df = max(face_dist[f], 1.0e-15)
         th = theta[f]
 
         if (tag == FACE_INTERIOR || tag == FACE_PERIODIC) && nb > Int32(0)
@@ -1035,7 +1185,7 @@ end
             else
                 dp_o = delta_p[o]
                 dp_nb = delta_p[nb]
-                dm = th * (face_dm_star[f] - dt * (dp_nb - dp_o) / df)
+                dm = th * (face_dm_star[f] - face_pressure_coupling[f] * (dp_nb - dp_o))
                 tdp = th * 0.5 * (dp_o + dp_nb)
                 face_dm[f] = dm
                 corr_rho[f] = dm * area
@@ -1257,6 +1407,44 @@ function solve_imex_stage_b!(
             t_stage;
             ndrange = n_faces,
         )
+        apply_implicit_rhie_chow_coupling_kernel!(backend)(
+            ws.face_dm_star,
+            ws.face_weight,
+            ws.face_pressure_coupling,
+            ws.theta,
+            ws.face_h_tilde,
+            ws.face_u_tilde,
+            ws.face_v_tilde,
+            ws.face_w_tilde,
+            ws.prim_star.rho,
+            ws.prim_star.c,
+            ws.fv_ws.prim.p,
+            ws.fv_ws.grads.dp_dx,
+            ws.fv_ws.grads.dp_dy,
+            ws.fv_ws.grads.dp_dz,
+            step.gen_x_mid,
+            step.gen_y_mid,
+            step.gen_z_mid,
+            step.centroid_x_mid,
+            step.centroid_y_mid,
+            step.centroid_z_mid,
+            graph.face_owner,
+            graph.face_neighbor,
+            graph.face_tag,
+            graph.face_area,
+            graph.face_nx,
+            graph.face_ny,
+            graph.face_nz,
+            step.face_wn,
+            step.face_dist,
+            config.fv.eos.mu,
+            config.fv.ma_limit,
+            config.rhie_chow_coeff,
+            config.rhie_chow_mach_floor,
+            dt_stage,
+            config.rhie_chow_time_scale == :acoustic;
+            ndrange = n_faces,
+        )
     end
 
     assemble_helmholtz_cell_system_kernel!(backend)(
@@ -1358,7 +1546,7 @@ function solve_imex_stage_b!(
                 graph.face_ny,
                 graph.face_nz,
                 step.face_wn,
-                step.face_dist,
+                ws.face_pressure_coupling,
                 config.fv.wall_bc,
                 dt_stage;
                 ndrange = n_faces,
@@ -1466,6 +1654,140 @@ function solve_imex_stage_b!(
     )
 end
 
+@inline function blended_low_mach_weight(ma_loc::Float64, theta::Float64, ma_limit::Float64, ma_limit_implicit::Float64)
+    return (1.0 - theta) * hllc_lm_low_mach_weight(ma_loc, ma_limit) + theta * hllc_lm_low_mach_weight(ma_loc, ma_limit_implicit)
+end
+
+@kernel function compute_pressure_dissipation_inv_dt_kernel!(
+    face_pdiss_inv_dt,
+    @Const(u),
+    @Const(v),
+    @Const(w),
+    @Const(c_sound),
+    @Const(theta),
+    @Const(face_owner),
+    @Const(face_neighbor),
+    @Const(face_tag),
+    @Const(face_nx),
+    @Const(face_ny),
+    @Const(face_nz),
+    @Const(face_wn),
+    @Const(face_dist),
+    ma_limit::Float64,
+    ma_limit_implicit::Float64,
+)
+    f = Int32(@index(Global))
+    @inbounds begin
+        o = face_owner[f]
+        nb = face_neighbor[f]
+        tag = face_tag[f]
+        face_pdiss_inv_dt[f] = 0.0
+        if (tag == FACE_INTERIOR || tag == FACE_PERIODIC) && nb > Int32(0) && o != nb
+            nx = face_nx[f]
+            ny = face_ny[f]
+            nz = face_nz[f]
+            wn = face_wn[f]
+            un_o = u[o] * nx + v[o] * ny + w[o] * nz
+            un_nb = u[nb] * nx + v[nb] * ny + w[nb] * nz
+            q_o = un_o - wn
+            q_nb = un_nb - wn
+            ut_sq_o = max(u[o] * u[o] + v[o] * v[o] + w[o] * w[o] - un_o * un_o, 0.0)
+            ut_sq_nb = max(u[nb] * u[nb] + v[nb] * v[nb] + w[nb] * w[nb] - un_nb * un_nb, 0.0)
+            c_min = max(min(c_sound[o], c_sound[nb]), 1.0e-30)
+            ma_loc = max(sqrt(q_o * q_o + ut_sq_o), sqrt(q_nb * q_nb + ut_sq_nb)) / c_min
+            phi_eff = blended_low_mach_weight(ma_loc, theta[f], ma_limit, ma_limit_implicit)
+            c_max = max(c_sound[o], c_sound[nb])
+            face_pdiss_inv_dt[f] = phi_eff * c_max / max(face_dist[f], 1.0e-15)
+        end
+    end
+end
+
+@kernel function blend_implicit_low_mach_dissipation_kernel!(
+    flux_rhou,
+    flux_rhov,
+    flux_rhow,
+    flux_rhoE,
+    face_p_fast,
+    @Const(face_pstar_dissipation),
+    @Const(face_ma_loc),
+    @Const(face_energy_pstar_factor),
+    @Const(theta),
+    @Const(face_owner),
+    @Const(face_neighbor),
+    @Const(face_tag),
+    @Const(face_area),
+    @Const(face_nx),
+    @Const(face_ny),
+    @Const(face_nz),
+    ma_limit::Float64,
+    ma_limit_implicit::Float64,
+)
+    f = Int32(@index(Global))
+    @inbounds begin
+        o = face_owner[f]
+        nb = face_neighbor[f]
+        tag = face_tag[f]
+        th = theta[f]
+        dissipation = face_pstar_dissipation[f]
+        if (tag == FACE_INTERIOR || tag == FACE_PERIODIC) && nb > Int32(0) && o != nb && th > 0.0 && dissipation != 0.0
+            ma_loc = face_ma_loc[f]
+            phi_used = hllc_lm_low_mach_weight(ma_loc, ma_limit)
+            if phi_used > 1.0e-12
+                phi_eff = blended_low_mach_weight(ma_loc, th, ma_limit, ma_limit_implicit)
+                delta_dissipation = (phi_eff / phi_used - 1.0) * dissipation
+                a = face_area[f]
+                flux_rhou[f] += delta_dissipation * face_nx[f] * a
+                flux_rhov[f] += delta_dissipation * face_ny[f] * a
+                flux_rhow[f] += delta_dissipation * face_nz[f] * a
+                flux_rhoE[f] += delta_dissipation * face_energy_pstar_factor[f] * a
+                face_p_fast[f] += delta_dissipation
+            end
+        end
+    end
+end
+
+"""
+    blend_implicit_low_mach_dissipation!(ws, graph, config)
+
+Re-weight the explicit HLLC-LM star-pressure dissipation of each interior face from
+`phi(Ma / fv.ma_limit)` to `phi_eff = (1 - theta_f) phi(Ma / fv.ma_limit) + theta_f phi(Ma / ma_limit_implicit)`.
+
+The star-pressure dissipation `D_f = p*_LM - (p_L + p_R)/2` stays explicit in Stage A at any
+`theta_f`; with the standard cutoff its low-Mach velocity scale `phi c ~ (pi/2)|u|/ma_limit`
+exceeds the advective speed several times and limits the explicit step to
+`phi c dt / d <~ 0.85`. Implicit faces instead carry it at the advective speed. The update is
+algebraically identical to evaluating HLLC-LM with `phi_eff`: only the momentum flux
+`D_f n` and the energy flux `D_f dF_rhoE/dp*` change. Must run after `compute_imex_sensors!`.
+"""
+function blend_implicit_low_mach_dissipation!(ws::IMEXWorkspace, graph, config::IMEXConfig)
+    n_faces = Int(graph.n_faces)
+    n_faces == 0 && return ws
+    config.ma_limit_implicit == config.fv.ma_limit && return ws
+    backend = KernelAbstractions.get_backend(ws.theta)
+    blend_implicit_low_mach_dissipation_kernel!(backend)(
+        ws.fv_ws.flux_rhou,
+        ws.fv_ws.flux_rhov,
+        ws.fv_ws.flux_rhow,
+        ws.fv_ws.flux_rhoE,
+        ws.fv_ws.face_p_fast,
+        ws.fv_ws.face_pstar_dissipation,
+        ws.fv_ws.face_ma_loc,
+        ws.fv_ws.face_energy_pstar_factor,
+        ws.theta,
+        graph.face_owner,
+        graph.face_neighbor,
+        graph.face_tag,
+        graph.face_area,
+        graph.face_nx,
+        graph.face_ny,
+        graph.face_nz,
+        config.fv.ma_limit,
+        config.ma_limit_implicit;
+        ndrange = n_faces,
+    )
+    return ws
+end
+
 @kernel function damp_implicit_wall_acoustic_flux_kernel!(
     flux_rhou,
     flux_rhov,
@@ -1560,6 +1882,7 @@ function advance_imex_step!(
     end
 
     compute_imex_sensors!(ws, ws.fv_ws.prim, ws.fv_ws.grads, step, config; dt = step.dt, t = t)
+    blend_implicit_low_mach_dissipation!(ws, graph, config)
 
     if n_faces > 0
         damp_implicit_wall_acoustic_flux_kernel!(backend)(
@@ -1670,6 +1993,7 @@ function advance_imex_rk2!(
 
     average_stage_pressure_kernel!(backend)(ws.p_ref, ws.p_ref, ws.fv_ws.prim.p; ndrange = n_cells)
     compute_imex_sensors!(ws, ws.fv_ws.prim, ws.fv_ws.grads, step, config; dt = step.dt, t = t_s2)
+    blend_implicit_low_mach_dissipation!(ws, graph, config)
 
     if n_faces > 0
         damp_implicit_wall_acoustic_flux_kernel!(backend)(

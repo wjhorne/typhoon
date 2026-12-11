@@ -35,5 +35,5 @@ Remove the two immediate barriers preventing `typhoon` from scaling to 50M movin
    - Multi-sub-box halo discovery exact Voronoi parity & tighter halo count on L-shaped Morton partitions.
    - Distributed lattice initialization exact total count, disjoint global IDs, and SDF exclusion parity.
 2. **Credibility & 1M-cell GPU VRAM Gate (`test/credibility/test_m9_scaling.jl`, RTX 4080 + 4-Rank MPI):**
-   - **1,000,000 moving 3D Voronoi cells** (`100^3`) on single 16 GB RTX 4080 with `chunk_size = 65536`: peak GPU memory `< 8 GB`, exact discrete GCL residual `< 1e-12`, and `mesh_end` reuse verified across 2 chained steps.
+   - **1,000,000 moving 3D Voronoi cells** (`100^3`) on single 16 GB RTX 4080 with `chunk_size = 65536`: peak GPU memory `< 8 GB` above the pre-build device baseline (measured after `GC.gc(true); CUDA.reclaim()`, so earlier tests and other users' allocations on a shared GPU do not count), exact discrete GCL residual `< 1e-12`, and `mesh_end` reuse verified across 2 chained steps.
    - **4-rank MPI parity & speedup:** `< 1e-12` parity on distributed TGV IMEX + moving sphere GCL with chunked geometry + packed halos, verifying parallel VTKHDF output even when `keep_polyhedra = false`.

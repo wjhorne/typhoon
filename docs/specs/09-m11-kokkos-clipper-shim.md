@@ -37,7 +37,7 @@ All pointers are either host pointers (`use_cuda = 0`, `Kokkos::OpenMP`) or CUDA
    - `void typhoon_kokkos_finalize(void);` (registered via `atexit`)
    - `int32_t typhoon_kokkos_has_cuda(void);`
 2. **POD Geometry Descriptors (`isbits` in Julia):**
-   - `TyphoonSDFPrimitive`: flat tagged primitive (`0=Empty, 1=Plane, 2=Sphere, 3=CylDuct, 4=CylObs, 5=Capsule, 6=Stadium`) with optional composed rigid-body quaternion transform `(tx, ty, tz, qw, qx, qy, qz)`. Arbitrary nested `CompositeSDF` and `RigidBodySDF` flatten in Julia into `n_sdf_prims` entries.
+   - `TyphoonSDFPrimitive`: flat tagged primitive (`0=Empty, 1=Plane, 2=Sphere, 3=CylDuct, 4=CylObs, 5=Capsule, 6=Stadium, 7=RoundedPlate`) with optional composed rigid-body quaternion transform `(tx, ty, tz, qw, qx, qy, qz)`. Arbitrary nested `CompositeSDF` and `RigidBodySDF` flatten in Julia into `n_sdf_prims` entries.
    - `TyphoonPortalPlane`: `(nx, ny, nz, d, tag)`.
    - `TyphoonDomainDesc`: axis bounds, unbounded/periodic flags, 6 face tags, `init_radius`, `mirror_band`, and pointers/counts for `extra_portals` and `sdf_prims`.
    - `TyphoonLBVHView`: raw flat SoA pointers directly from M10 `MortonLBVH` (`sorted_indices`, `inv_leaf`, `sorted_x/y/z`, `left_child`, `right_child`, `bbox_xmin..zmax`, `node_mask`, `n_points`).
@@ -59,7 +59,7 @@ All pointers are either host pointers (`use_cuda = 0`, `Kokkos::OpenMP`) or CUDA
 ## Verification Gates
 
 1. **Unit parity (`test/unit/test_m11_kokkos_clipper.jl`, CPU + RTX 4080, `CUDA.allowscalar(false)`):**
-   - Exact `< 1e-13` parity vs pure-Julia clipper on periodic boxes, closed boxes, extruded slabs, oblique portals, `PlaneSDF`, `SphereObstacleSDF`, `CylinderDuctSDF`, `CylinderObstacleSDF`, `CapsuleObstacleSDF`, `StadiumObstacleSDF`, rotated `RigidBodySDF`, nested `CompositeSDF`, unbounded active-set clouds, degenerate octahedron / regular lattices, and 50:1 graded clouds.
+   - Exact `< 1e-13` parity vs pure-Julia clipper on periodic boxes, closed boxes, extruded slabs, oblique portals, `PlaneSDF`, `SphereObstacleSDF`, `CylinderDuctSDF`, `CylinderObstacleSDF`, `CapsuleObstacleSDF`, `StadiumObstacleSDF`, rotated `RoundedPlateObstacleSDF`, rotated `RigidBodySDF`, nested `CompositeSDF`, unbounded active-set clouds, degenerate octahedron / regular lattices, and 50:1 graded clouds.
    - Both `build_voronoi_cells!` (`check_face_reciprocity`: 0 unmatched, `< 1e-13`) and `build_voronoi_compact` (CSR closure `< 1e-12`, atomic-overflow retry test with intentionally tiny `face_capacity`).
 2. **Throughput & credibility (`test/credibility/test_m11_kokkos_scaling.jl`, CPU + RTX 4080):**
    - **1,000,000-cell 3D Voronoi GPU throughput gate:** `>= 2.5 Mcells/s` end-to-end `build_voronoi_compact` on RTX 4080 (`<= 400 ms` per build), plus 1M-cell moving-Voronoi GCL `< 1e-12` and 5-component free-stream `< 1e-11`.

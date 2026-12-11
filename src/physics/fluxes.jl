@@ -35,6 +35,9 @@ end
     flux_rhow,
     flux_rhoE,
     face_p_fast,
+    face_pstar_dissipation,
+    face_ma_loc,
+    face_energy_pstar_factor,
     @Const(rho),
     @Const(u),
     @Const(v),
@@ -98,6 +101,9 @@ end
         cz = face_cz[f]
         wn = face_wn[f]
         df = face_dist[f]
+        pstar_dissipation = 0.0
+        ma_loc = 0.0
+        energy_pstar_factor = 0.0
 
         rxL = cx - centroid_x[o]
         ryL = cy - centroid_y[o]
@@ -149,7 +155,7 @@ end
             rhoR = max(rhoR, 1.0e-15 * rho[nb])
             pR = max(pR, 1.0e-15 * p[nb])
 
-            fr, fu, fv, fw, fe, pf = hllc_lm_flux(
+            fr, fu, fv, fw, fe, pf, pstar_dissipation, ma_loc, energy_pstar_factor = hllc_lm_flux_with_low_mach_data(
                 rhoL, uL, vL, wL, pL,
                 rhoR, uR, vR, wR, pR,
                 nx, ny, nz, wn,
@@ -292,5 +298,8 @@ end
         flux_rhow[f] = fw * area
         flux_rhoE[f] = fe * area
         face_p_fast[f] = pf
+        face_pstar_dissipation[f] = pstar_dissipation
+        face_ma_loc[f] = ma_loc
+        face_energy_pstar_factor[f] = energy_pstar_factor
     end
 end

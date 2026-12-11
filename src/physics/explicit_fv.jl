@@ -55,6 +55,9 @@ mutable struct ExplicitFVWorkspace{VF <: AbstractVector{Float64}}
     flux_rhow::VF
     flux_rhoE::VF
     face_p_fast::VF
+    face_pstar_dissipation::VF
+    face_ma_loc::VF
+    face_energy_pstar_factor::VF
     stage_state::EulerState{VF}
 end
 
@@ -67,6 +70,9 @@ function ExplicitFVWorkspace(backend, n_cells::Integer, n_faces::Integer)
         PrimitiveLimiters(backend, n_cells),
         zeros_device(backend, Float64, n_cells),
         fr,
+        zeros_device(backend, Float64, nf),
+        zeros_device(backend, Float64, nf),
+        zeros_device(backend, Float64, nf),
         zeros_device(backend, Float64, nf),
         zeros_device(backend, Float64, nf),
         zeros_device(backend, Float64, nf),
@@ -97,6 +103,9 @@ function ensure_explicit_workspace!(
         ws.flux_rhow = zeros_device(backend, Float64, nf)
         ws.flux_rhoE = zeros_device(backend, Float64, nf)
         ws.face_p_fast = zeros_device(backend, Float64, nf)
+        ws.face_pstar_dissipation = zeros_device(backend, Float64, nf)
+        ws.face_ma_loc = zeros_device(backend, Float64, nf)
+        ws.face_energy_pstar_factor = zeros_device(backend, Float64, nf)
     end
     return ws
 end
@@ -183,6 +192,9 @@ function compute_explicit_face_fluxes!(
             ws.flux_rhow,
             ws.flux_rhoE,
             ws.face_p_fast,
+            ws.face_pstar_dissipation,
+            ws.face_ma_loc,
+            ws.face_energy_pstar_factor,
             ws.prim.rho,
             ws.prim.u,
             ws.prim.v,

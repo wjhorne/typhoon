@@ -29,6 +29,7 @@ constexpr int32_t SDF_KIND_CYLINDER_DUCT = 3;
 constexpr int32_t SDF_KIND_CYLINDER_OBSTACLE = 4;
 constexpr int32_t SDF_KIND_CAPSULE = 5;
 constexpr int32_t SDF_KIND_STADIUM = 6;
+constexpr int32_t SDF_KIND_ROUNDED_PLATE = 7;
 
 KOKKOS_INLINE_FUNCTION int32_t popcount64(uint64_t bits) {
 #if defined(__CUDA_ARCH__)
@@ -199,6 +200,24 @@ KOKKOS_INLINE_FUNCTION void eval_sdf_primitive_local(
             }
             return;
         }
+        case SDF_KIND_ROUNDED_PLATE: {
+            const double dx = x - clamp_val(x, -prim.p0, prim.p0);
+            const double dy = y - clamp_val(y, -prim.p1, prim.p1);
+            const double r = Kokkos::sqrt(dx * dx + dy * dy + z * z);
+            if (r > 1.0e-15) {
+                const double inv_r = 1.0 / r;
+                phi = r - prim.p2;
+                gx = dx * inv_r;
+                gy = dy * inv_r;
+                gz = z * inv_r;
+            } else {
+                phi = -prim.p2;
+                gx = 0.0;
+                gy = 0.0;
+                gz = 1.0;
+            }
+            return;
+        }
         default: {
             phi = std::numeric_limits<double>::infinity();
             gx = 0.0;
@@ -241,6 +260,8 @@ KOKKOS_INLINE_FUNCTION double mirror_cutoff_primitive(const TyphoonSDFPrimitive&
         case SDF_KIND_CAPSULE:
         case SDF_KIND_STADIUM:
             return band < 0.75 * prim.p1 ? band : 0.75 * prim.p1;
+        case SDF_KIND_ROUNDED_PLATE:
+            return band < 0.75 * prim.p2 ? band : 0.75 * prim.p2;
         default:
             return 0.0;
     }
@@ -1050,7 +1071,7 @@ KOKKOS_INLINE_FUNCTION int32_t clip_lbvh_leaf(
         nbr_id = 0;
         ftag = FACE_OPEN;
     } else if (k1 > lbvh.n_fluid) {
-        nbr_id = 0;
+        nbr_id = -k1;
         ftag = FACE_SOLID_WALL;
     } else if (!is_zero_shift) {
         nbr_id = k1;
@@ -1222,6 +1243,74 @@ KOKKOS_INLINE_FUNCTION int32_t clip_voronoi_lbvh_shift(
 }
 
 template <int32_t MaxP, int32_t MaxV>
+KOKKOS_INLINE_FUNCTION int32_t clip_voronoi_lbvh_all_shifts(
+    LocalPolyhedron<MaxP, MaxV>& cell,
+    const TyphoonLBVHView& lbvh,
+    const TyphoonDomainDesc& domain,
+    int32_t* stack_node,
+    double* stack_dist,
+    int32_t global_cell_1based,
+    double xi, double yi, double zi,
+    double lx, double ly, double lz,
+    int32_t site_filter,
+    int32_t pre_lo,
+    int32_t pre_hi,
+    double pre_clip_sq,
+    double r_cap_sq,
+    double skip_below,
+    int32_t max_planes,
+    int32_t max_vertices
+) {
+    const int32_t n_sx = domain.periodic_x ? 3 : 1;
+    const int32_t n_sy = domain.periodic_y ? 3 : 1;
+    const int32_t n_sz = domain.periodic_z ? 3 : 1;
+    for (int32_t iz = 0; iz < n_sz; ++iz) {
+        const int32_t sz = iz == 0 ? 0 : (iz == 1 ? -1 : 1);
+        const double qz = zi - static_cast<double>(sz) * lz;
+        if (sz != 0 && lbvh.n_points >= 2) {
+            const double dz_d = axis_dist_d(qz, lbvh.bbox_zmin[0], lbvh.bbox_zmax[0]);
+            const double bound_z = 4.0 * cell.rmax_sq * (1.0 + 1.0e-12);
+            if (dz_d * dz_d > (bound_z < r_cap_sq ? bound_z : r_cap_sq)) {
+                continue;
+            }
+        }
+        for (int32_t iy = 0; iy < n_sy; ++iy) {
+            const int32_t sy = iy == 0 ? 0 : (iy == 1 ? -1 : 1);
+            const double qy = yi - static_cast<double>(sy) * ly;
+            if (sy != 0 && lbvh.n_points >= 2) {
+                const double dy_d = axis_dist_d(qy, lbvh.bbox_ymin[0], lbvh.bbox_ymax[0]);
+                const double bound_y = 4.0 * cell.rmax_sq * (1.0 + 1.0e-12);
+                if (dy_d * dy_d > (bound_y < r_cap_sq ? bound_y : r_cap_sq)) {
+                    continue;
+                }
+            }
+            for (int32_t ix = 0; ix < n_sx; ++ix) {
+                const int32_t sx = ix == 0 ? 0 : (ix == 1 ? -1 : 1);
+                const double qx = xi - static_cast<double>(sx) * lx;
+                if (sx != 0 && lbvh.n_points >= 2) {
+                    const double dx_d = axis_dist_d(qx, lbvh.bbox_xmin[0], lbvh.bbox_xmax[0]);
+                    const double bound_x = 4.0 * cell.rmax_sq * (1.0 + 1.0e-12);
+                    if (dx_d * dx_d > (bound_x < r_cap_sq ? bound_x : r_cap_sq)) {
+                        continue;
+                    }
+                }
+                const bool is_zero = (sx == 0) && (sy == 0) && (sz == 0);
+                const int32_t code = clip_voronoi_lbvh_shift(
+                    cell, lbvh, stack_node, stack_dist, global_cell_1based,
+                    qx, qy, qz, is_zero, site_filter,
+                    pre_lo, pre_hi, pre_clip_sq,
+                    r_cap_sq, skip_below, max_planes, max_vertices
+                );
+                if (code != 0 || cell.is_empty) {
+                    return code;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+template <int32_t MaxP, int32_t MaxV>
 KOKKOS_INLINE_FUNCTION int32_t clip_single_voronoi_cell(
     LocalPolyhedron<MaxP, MaxV>& cell,
     const TyphoonLBVHView& lbvh,
@@ -1309,7 +1398,7 @@ KOKKOS_INLINE_FUNCTION int32_t clip_single_voronoi_cell(
                     const double dist_sq = rx * rx + ry * ry + rz * rz;
                     if (dist_sq > 1.0e-28) {
                         const int32_t code = cell.clip_halfspace(
-                            rx, ry, rz, -0.5 * dist_sq, 0, FACE_SOLID_WALL, max_planes, max_vertices
+                            rx, ry, rz, -0.5 * dist_sq, -global_cell_1based, FACE_SOLID_WALL, max_planes, max_vertices
                         );
                         if (code != 0 || cell.is_empty) {
                             return code;
@@ -1323,101 +1412,57 @@ KOKKOS_INLINE_FUNCTION int32_t clip_single_voronoi_cell(
     int32_t stack_node[LBVH_STACK_CAP];
     double stack_dist[LBVH_STACK_CAP];
 
-    const bool has_wall_ghosts = (lbvh.n_fluid_and_wall > lbvh.n_fluid);
-    const int32_t n_passes = has_wall_ghosts ? 2 : 1;
-    const int32_t n_sx = domain.periodic_x ? 3 : 1;
-    const int32_t n_sy = domain.periodic_y ? 3 : 1;
-    const int32_t n_sz = domain.periodic_z ? 3 : 1;
+    const int32_t all_sites_filter = 0;
+    double needed_sq = 4.0 * cell.rmax_sq * (1.0 + 1.0e-12);
+    double r_cap_sq = needed_sq;
+    int32_t pre_lo = 1;
+    int32_t pre_hi = 0;
+    double pre_clip_sq = 0.0;
 
-    for (int32_t pass_idx = 1; pass_idx <= n_passes; ++pass_idx) {
-        const int32_t site_filter = has_wall_ghosts ? pass_idx : 0;
-        double needed_sq = 4.0 * cell.rmax_sq * (1.0 + 1.0e-12);
-        double r_cap_sq = needed_sq;
-        int32_t pre_lo = 1;
-        int32_t pre_hi = 0;
-        double pre_clip_sq = 0.0;
-
-        if (pass_idx == 1) {
-            const double d_seed_sq = lbvh_seed_radius_sq(lbvh, my_leaf_1based, xi, yi, zi, site_filter);
-            if (Kokkos::isfinite(d_seed_sq)) {
-                const double seeded = 3.5 * d_seed_sq;
-                r_cap_sq = seeded < needed_sq ? seeded : needed_sq;
-                pre_lo = my_leaf_1based - 6 > 1 ? my_leaf_1based - 6 : 1;
-                pre_hi = my_leaf_1based + 6 < lbvh.n_points ? my_leaf_1based + 6 : lbvh.n_points;
-                pre_clip_sq = r_cap_sq;
-                for (int32_t l1 = pre_lo; l1 <= pre_hi; ++l1) {
-                    if (l1 == my_leaf_1based) {
-                        continue;
-                    }
-                    const int32_t code = clip_lbvh_leaf(
-                        cell, lbvh, global_cell_1based, xi, yi, zi, true,
-                        site_filter, l1, 1, 0, 0.0,
-                        pre_clip_sq, 0.0, max_planes, max_vertices
-                    );
-                    if (code != 0 || cell.is_empty) {
-                        return code;
-                    }
-                }
-                needed_sq = 4.0 * cell.rmax_sq * (1.0 + 1.0e-12);
-                if (needed_sq < r_cap_sq) {
-                    r_cap_sq = needed_sq;
-                }
+    const double d_seed_sq = lbvh_seed_radius_sq(lbvh, my_leaf_1based, xi, yi, zi, all_sites_filter);
+    if (Kokkos::isfinite(d_seed_sq)) {
+        const double seeded = 3.5 * d_seed_sq;
+        r_cap_sq = seeded < needed_sq ? seeded : needed_sq;
+        pre_lo = my_leaf_1based - 6 > 1 ? my_leaf_1based - 6 : 1;
+        pre_hi = my_leaf_1based + 6 < lbvh.n_points ? my_leaf_1based + 6 : lbvh.n_points;
+        pre_clip_sq = r_cap_sq;
+        for (int32_t l1 = pre_lo; l1 <= pre_hi; ++l1) {
+            if (l1 == my_leaf_1based) {
+                continue;
+            }
+            const int32_t code = clip_lbvh_leaf(
+                cell, lbvh, global_cell_1based, xi, yi, zi, true,
+                all_sites_filter, l1, 1, 0, 0.0,
+                pre_clip_sq, 0.0, max_planes, max_vertices
+            );
+            if (code != 0 || cell.is_empty) {
+                return code;
             }
         }
-        double prev_cap_sq = 0.0;
-        while (true) {
-            const double skip_below = prev_cap_sq * (1.0 - 1.0e-12);
-            for (int32_t iz = 0; iz < n_sz; ++iz) {
-                const int32_t sz = iz == 0 ? 0 : (iz == 1 ? -1 : 1);
-                const double qz = zi - static_cast<double>(sz) * lz;
-                if (sz != 0 && lbvh.n_points >= 2) {
-                    const double dz_d = axis_dist_d(qz, lbvh.bbox_zmin[0], lbvh.bbox_zmax[0]);
-                    const double bound_z = 4.0 * cell.rmax_sq * (1.0 + 1.0e-12);
-                    if (dz_d * dz_d > (bound_z < r_cap_sq ? bound_z : r_cap_sq)) {
-                        continue;
-                    }
-                }
-                for (int32_t iy = 0; iy < n_sy; ++iy) {
-                    const int32_t sy = iy == 0 ? 0 : (iy == 1 ? -1 : 1);
-                    const double qy = yi - static_cast<double>(sy) * ly;
-                    if (sy != 0 && lbvh.n_points >= 2) {
-                        const double dy_d = axis_dist_d(qy, lbvh.bbox_ymin[0], lbvh.bbox_ymax[0]);
-                        const double bound_y = 4.0 * cell.rmax_sq * (1.0 + 1.0e-12);
-                        if (dy_d * dy_d > (bound_y < r_cap_sq ? bound_y : r_cap_sq)) {
-                            continue;
-                        }
-                    }
-                    for (int32_t ix = 0; ix < n_sx; ++ix) {
-                        const int32_t sx = ix == 0 ? 0 : (ix == 1 ? -1 : 1);
-                        const double qx = xi - static_cast<double>(sx) * lx;
-                        if (sx != 0 && lbvh.n_points >= 2) {
-                            const double dx_d = axis_dist_d(qx, lbvh.bbox_xmin[0], lbvh.bbox_xmax[0]);
-                            const double bound_x = 4.0 * cell.rmax_sq * (1.0 + 1.0e-12);
-                            if (dx_d * dx_d > (bound_x < r_cap_sq ? bound_x : r_cap_sq)) {
-                                continue;
-                            }
-                        }
-                        const bool is_zero = (sx == 0) && (sy == 0) && (sz == 0);
-                        const int32_t code = clip_voronoi_lbvh_shift(
-                            cell, lbvh, stack_node, stack_dist, global_cell_1based,
-                            qx, qy, qz, is_zero, site_filter,
-                            pre_lo, pre_hi, pre_clip_sq,
-                            r_cap_sq, skip_below, max_planes, max_vertices
-                        );
-                        if (code != 0 || cell.is_empty) {
-                            return code;
-                        }
-                    }
-                }
-            }
-            needed_sq = 4.0 * cell.rmax_sq * (1.0 + 1.0e-12);
-            if (r_cap_sq >= needed_sq) {
-                break;
-            }
-            prev_cap_sq = r_cap_sq;
-            const double next_grow = 4.0 * r_cap_sq > needed_sq * 1.0e-12 ? 4.0 * r_cap_sq : needed_sq * 1.0e-12;
-            r_cap_sq = next_grow < needed_sq ? next_grow : needed_sq;
+        needed_sq = 4.0 * cell.rmax_sq * (1.0 + 1.0e-12);
+        if (needed_sq < r_cap_sq) {
+            r_cap_sq = needed_sq;
         }
+    }
+
+    double prev_cap_sq = 0.0;
+    while (true) {
+        const double skip_below = prev_cap_sq * (1.0 - 1.0e-12);
+        const int32_t code = clip_voronoi_lbvh_all_shifts(
+            cell, lbvh, domain, stack_node, stack_dist, global_cell_1based,
+            xi, yi, zi, lx, ly, lz, all_sites_filter,
+            pre_lo, pre_hi, pre_clip_sq, r_cap_sq, skip_below, max_planes, max_vertices
+        );
+        if (code != 0 || cell.is_empty) {
+            return code;
+        }
+        needed_sq = 4.0 * cell.rmax_sq * (1.0 + 1.0e-12);
+        if (r_cap_sq >= needed_sq) {
+            break;
+        }
+        prev_cap_sq = r_cap_sq;
+        const double next_grow = 4.0 * r_cap_sq > needed_sq * 1.0e-12 ? 4.0 * r_cap_sq : needed_sq * 1.0e-12;
+        r_cap_sq = next_grow < needed_sq ? next_grow : needed_sq;
     }
 
     if (!cell.is_empty) {

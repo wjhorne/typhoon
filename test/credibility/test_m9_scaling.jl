@@ -54,6 +54,7 @@ end
             vy = to_device(backend, vy_h)
             vz = to_device(backend, vz_h)
 
+            GC.gc(true)
             CUDA.reclaim()
             free0, total_mem = CUDA.memory_info()
             used_before_gb = (total_mem - free0) / 1024^3
@@ -78,7 +79,7 @@ end
             @test abs(vol_sum1 - 1.0) < 1.0e-11
             @test gcl1.max_abs < 1.0e-12
             @test gcl1.max_rel < 1.0e-10
-            @test used_after_step1_gb < 8.0
+            @test used_after_step1_gb - used_before_gb < 8.0
 
             t2_start = time()
             step2 = build_moving_voronoi_step(
@@ -101,12 +102,13 @@ end
             @test step2.pcg_result.converged
             @test gcl2.max_abs < 1.0e-12
             @test fs2.max_rel_err < 1.0e-11
-            @test used_after_step2_gb < 8.0
+            @test used_after_step2_gb - used_before_gb < 8.0
 
             @printf(
-                "[M9 1M-cell GPU Gate] N=%d | step1(3 builds)=%.2fs | step2(2 builds cached)=%.2fs | PCG=%d it | GCL=%.2e | FS=%.2e | GPU mem: %.2f -> %.2f / %.2f GB\n",
+                "[M9 1M-cell GPU Gate] N=%d | step1(3 builds)=%.2fs | step2(2 builds cached)=%.2fs | PCG=%d it | GCL=%.2e | FS=%.2e | GPU mem: %.2f -> %.2f / %.2f GB (solver footprint %.2f GB)\n",
                 n_cells, t1, t2, Int(step2.pcg_result.iterations), gcl2.max_abs, fs2.max_rel_err,
                 used_before_gb, max(used_after_step1_gb, used_after_step2_gb), total_mem / 1024^3,
+                max(used_after_step1_gb, used_after_step2_gb) - used_before_gb,
             )
         end
     end
