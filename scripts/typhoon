@@ -6,6 +6,8 @@ IMAGE_NAME="${IMAGE_NAME:-typhoon:dev}"
 TYPHOON_GPU="${TYPHOON_GPU:-1}"
 TYPHOON_BACKEND="${TYPHOON_BACKEND:-auto}"
 JULIA_DEPOT_VOLUME="${JULIA_DEPOT_VOLUME:-typhoon-julia-depot}"
+TYPHOON_RUNTIME="${TYPHOON_RUNTIME:-container}"
+TYPHOON_NATIVE_ENV="${TYPHOON_NATIVE_ENV:-${REPO_ROOT}/scripts/env/native_env.sh}"
 
 detect_engine() {
     if [[ -n "${CONTAINER_ENGINE:-}" ]]; then
@@ -31,7 +33,30 @@ ensure_engine() {
     fi
 }
 
+source_native_env() {
+    if [[ ! -f "${TYPHOON_NATIVE_ENV}" ]]; then
+        echo "TYPHOON_RUNTIME=native needs a host environment script at ${TYPHOON_NATIVE_ENV} (override with TYPHOON_NATIVE_ENV); see docs/WORKFLOW.md." >&2
+        exit 1
+    fi
+    # shellcheck disable=SC1090
+    source "${TYPHOON_NATIVE_ENV}"
+}
+
+run_native() {
+    if [[ "${1:-}" == "--interactive" ]]; then
+        shift
+    fi
+    source_native_env
+    export TYPHOON_BACKEND OMP_PROC_BIND="${OMP_PROC_BIND:-false}"
+    cd "${REPO_ROOT}"
+    "$@"
+}
+
 run_container() {
+    if [[ "${TYPHOON_RUNTIME}" == "native" ]]; then
+        run_native "$@"
+        return
+    fi
     ensure_engine
     local interactive_flag=()
     if [[ "${1:-}" == "--interactive" ]]; then
@@ -73,7 +98,16 @@ case "${cmd}" in
         "${ENGINE}" build -f "${REPO_ROOT}/Containerfile" --build-arg "KOKKOS_ARCH=${kokkos_arch}" -t "${IMAGE_NAME}" "${REPO_ROOT}"
         ;;
     build-kokkos)
-        run_container bash -lc 'cmake -S /workspace/ext/kokkos_clipper -B /workspace/ext/kokkos_clipper/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=/opt/kokkos/bin/nvcc_wrapper -DCMAKE_PREFIX_PATH=/opt/kokkos && cmake --build /workspace/ext/kokkos_clipper/build -j"$(nproc)"'
+        if [[ "${TYPHOON_RUNTIME}" == "native" ]]; then
+            source_native_env
+            export TYPHOON_NATIVE_ENV
+            [[ -f "${KOKKOS_ROOT}/lib64/cmake/Kokkos/KokkosConfig.cmake" ]] || "${REPO_ROOT}/scripts/build_kokkos_native.sh"
+            cmake -S "${REPO_ROOT}/ext/kokkos_clipper" -B "${REPO_ROOT}/ext/kokkos_clipper/build" -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_CXX_COMPILER="${KOKKOS_ROOT}/bin/nvcc_wrapper" -DCMAKE_PREFIX_PATH="${KOKKOS_ROOT}"
+            cmake --build "${REPO_ROOT}/ext/kokkos_clipper/build" -j"${TYPHOON_BUILD_JOBS:-16}"
+            exit 0
+        fi
+        run_container bash -lc 'cmake -S /workspace/ext/kokkos_clipper -B /workspace/ext/kokkos_clipper/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=/opt/kokkos/bin/nvcc_wrapper -DCMAKE_PREFIX_PATH=/opt/kokkos && cmake --build /workspace/ext/kokkos_clipper/build -j"${TYPHOON_BUILD_JOBS:-16}"'
         ;;
     bootstrap)
         run_container julia --project=/workspace /workspace/scripts/bootstrap_env.jl
@@ -150,6 +184,9 @@ Commands:
 
 Environment overrides:
   CONTAINER_ENGINE=docker|podman  TYPHOON_GPU=1|0  TYPHOON_BACKEND=auto|cuda|cpu
+  TYPHOON_RUNTIME=container|native  (native sources the host environment script TYPHOON_NATIVE_ENV, default
+                                     scripts/env/native_env.sh (git-ignored, see docs/WORKFLOW.md), and builds
+                                     Kokkos from the ext/kokkos submodule into .local/)
 EOF
         ;;
     *)

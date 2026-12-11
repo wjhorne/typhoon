@@ -38,3 +38,7 @@ docs/media/
 
 # Compiled C++/Kokkos shim build directory
 ext/kokkos_clipper/build/
+
+# native build artifacts and host-specific environment scripts
+.local/
+scripts/env/
