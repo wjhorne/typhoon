@@ -209,6 +209,167 @@ end
             end
             @test MPI.Allreduce(err_s, MPI.MAX, comm) < 1.0e-12
 
+            @testset "Distributed Resolution Metric, Global N_pred / s_budget & Recycle Budget" begin
+                base_flow = BaseFlowState(1.0, 0.0, 0.0, 0.0, 2.0)
+                res_cfg_free = ResolutionConfig(:wmles; base_flow_tol = 1.0e-3, sgs_model = false, max_cells = 1_000_000)
+
+                f_ref_free = ResolutionField(backend, n_all)
+                compute_resolution_field!(
+                    f_ref_free, st_ref_u, step_ref, eos, base_flow, domain, EmptySDF(), res_cfg_free;
+                    update_hysteresis = false,
+                )
+                dim_ref, slab_ref, _ = detect_mesh_dimension(gx_ref_d, gy_ref_d, gz_ref_d, domain)
+                n_pred_ref = predict_cell_count(
+                    step_ref.vol_mid, f_ref_free.dn_target, f_ref_free.dt_target, dim_ref, slab_ref,
+                )
+
+                f_dist_free = ResolutionField(backend, n_total)
+                compute_resolution_field!(
+                    f_dist_free, st_d_u, dmesh, eos, base_flow, domain, EmptySDF(), res_cfg_free;
+                    update_hysteresis = false,
+                )
+                dim_d, slab_d, _ = detect_mesh_dimension(
+                    dmesh.gen_x, dmesh.gen_y, dmesh.gen_z, domain;
+                    n_owned = n_owned, comm = comm,
+                )
+                @test dim_d == dim_ref
+                @test isapprox(slab_d, slab_ref; atol = 1.0e-14)
+
+                n_pred_dist = predict_cell_count(
+                    dmesh.volume, f_dist_free.dn_target, f_dist_free.dt_target, dim_d, slab_d;
+                    n_owned = n_owned, comm = comm,
+                )
+                @test abs(n_pred_dist - n_pred_ref) / max(n_pred_ref, 1.0) < 1.0e-11
+
+                s_ref_h = to_host(f_ref_free.sensor_S)[owned_gids_int]
+                ht_ref_h = to_host(f_ref_free.h_target)[owned_gids_int]
+                dn_ref_h = to_host(f_ref_free.dn_target)[owned_gids_int]
+                dt_ref_h = to_host(f_ref_free.dt_target)[owned_gids_int]
+
+                s_dist_h = to_host(f_dist_free.sensor_S)[1:n_owned]
+                ht_dist_h = to_host(f_dist_free.h_target)[1:n_owned]
+                dn_dist_h = to_host(f_dist_free.dn_target)[1:n_owned]
+                dt_dist_h = to_host(f_dist_free.dt_target)[1:n_owned]
+
+                @test MPI.Allreduce(maximum(abs.(s_dist_h .- s_ref_h)), MPI.MAX, comm) < 1.0e-11
+                @test MPI.Allreduce(maximum(abs.(ht_dist_h .- ht_ref_h)), MPI.MAX, comm) < 1.0e-11
+                @test MPI.Allreduce(maximum(abs.(dn_dist_h .- dn_ref_h)), MPI.MAX, comm) < 1.0e-11
+                @test MPI.Allreduce(maximum(abs.(dt_dist_h .- dt_ref_h)), MPI.MAX, comm) < 1.0e-11
+
+                tight_global_cap = max(16.0, 0.25 * n_pred_ref)
+                res_cfg_tight = ResolutionConfig(:wmles; base_flow_tol = 1.0e-3, sgs_model = false, max_cells = round(Int64, tight_global_cap))
+
+                f_ref_tight = ResolutionField(backend, n_all)
+                compute_resolution_field!(
+                    f_ref_tight, st_ref_u, step_ref, eos, base_flow, domain, EmptySDF(), res_cfg_tight;
+                    update_hysteresis = false,
+                    global_max_cells = tight_global_cap,
+                )
+
+                f_dist_tight = ResolutionField(backend, n_total)
+                compute_resolution_field!(
+                    f_dist_tight, st_d_u, dmesh, eos, base_flow, domain, EmptySDF(), res_cfg_tight;
+                    update_hysteresis = false,
+                    global_max_cells = tight_global_cap,
+                )
+
+                @test f_dist_tight.budget_scale > 1.0
+                @test abs(f_dist_tight.budget_scale - f_ref_tight.budget_scale) / f_ref_tight.budget_scale < 1.0e-11
+                bs_min = MPI.Allreduce(f_dist_tight.budget_scale, MPI.MIN, comm)
+                bs_max = MPI.Allreduce(f_dist_tight.budget_scale, MPI.MAX, comm)
+                @test abs(bs_max - bs_min) <= 1.0e-14 * max(bs_max, 1.0)
+
+                n_pred_tight_dist = predict_cell_count(
+                    dmesh.volume, f_dist_tight.dn_target, f_dist_tight.dt_target, dim_d, slab_d;
+                    n_owned = n_owned, comm = comm,
+                )
+                @test n_pred_tight_dist <= tight_global_cap * (1.0 + 1.0e-9)
+
+                ht_tight_ref = to_host(f_ref_tight.h_target)[owned_gids_int]
+                ht_tight_dist = to_host(f_dist_tight.h_target)[1:n_owned]
+                @test MPI.Allreduce(maximum(abs.(ht_tight_dist .- ht_tight_ref)), MPI.MAX, comm) < 1.0e-10
+
+                n_pred_loc = predict_cell_count(
+                    dmesh.volume, f_dist_free.dn_target, f_dist_free.dt_target, dim_d, slab_d;
+                    n_owned = n_owned,
+                )
+                rbudget = compute_distributed_recycle_budget(n_owned, n_pred_loc, 1000, comm)
+                @test rbudget.n_owned_global == Int64(n_all)
+                @test abs(rbudget.n_pred_global - n_pred_dist) / max(n_pred_dist, 1.0) < 1.0e-12
+                @test rbudget.max_cells_global == Int64(1000) * Int64(n_ranks)
+                @test rbudget.per_rank_cap == Int64(1000)
+                @test rbudget.local_deficit == Int64(0)
+                @test rbudget.global_headroom == Int64(1000) * Int64(n_ranks) - Int64(n_all)
+                @test rbudget.imbalance_ratio >= 1.0
+
+                skew_owned = rank == 0 ? 120 : 20
+                rb_skew = compute_distributed_recycle_budget(skew_owned, Float64(skew_owned), 100, comm)
+                @test rb_skew.local_deficit == (rank == 0 ? Int64(20) : Int64(0))
+                if n_ranks > 1
+                    @test rb_skew.needs_rebalance
+                    @test rb_skew.imbalance_ratio > 1.15
+                end
+
+                deck_mpi_res = """
+                [simulation]
+                name = "phase5_mpi_resolution"
+                max_steps = 2
+                cfl = 0.35
+
+                [fluid]
+                gamma = 1.4
+                R_gas = 1.0
+                mu = 1.0e-3
+
+                [ambient]
+                rho = 1.0
+                p = 1.0
+                u = 0.1
+
+                [ambient.perturbation]
+                type = "gaussian_pressure"
+                center = [0.5, 0.5, 0.5]
+                radius = 0.2
+                amplitude = 0.2
+
+                [domain]
+                type = "periodic_box"
+                xmin = 0.0
+                xmax = 1.0
+                ymin = 0.0
+                ymax = 1.0
+                zmin = 0.0
+                zmax = 1.0
+
+                [domain.mesh]
+                nx = 4
+                ny = 4
+                nz = 4
+                jitter = 0.08
+                seed = 5
+
+                [active_set]
+                enabled = false
+
+                [resolution]
+                preset = "wmles"
+                max_cells = 8
+
+                [solver]
+                scheme = "explicit"
+
+                [output]
+                log_every = 0
+                """
+                res_mpi = run_simulation!(parse_case_toml(deck_mpi_res); backend = backend, comm = comm, verbose = false)
+                @test res_mpi.steps_completed == 2
+                @test res_mpi.n_cells == 64
+                @test res_mpi.budget_scale > 1.0
+                bs_mpi_min = MPI.Allreduce(res_mpi.budget_scale, MPI.MIN, comm)
+                bs_mpi_max = MPI.Allreduce(res_mpi.budget_scale, MPI.MAX, comm)
+                @test abs(bs_mpi_max - bs_mpi_min) <= 1.0e-14 * max(bs_mpi_max, 1.0)
+            end
+
             if backend isa CPU
                 vtk_path = joinpath("/tmp", "typhoon_m7_parallel_nr$(n_ranks).vtkhdf")
                 summary = write_vtkhdf_polyhedra_parallel(

@@ -89,7 +89,7 @@ export refine_wall_layers_normal!, coarsen_wall_layers_normal!, split_wall_colum
 export bind_mpi_gpu_device!, detect_cuda_aware_mpi, HaloCommBuffers, DistributedHaloMap, DistributedVoronoiMesh
 export exchange_packed_halos!, exchange_halo!, exchange_state_halo!, exchange_primitive_halo!, exchange_gradient_halo!, exchange_limiter_halo!
 export partition_generators_morton, build_distributed_voronoi
-export compute_distributed_conserved_totals
+export compute_distributed_conserved_totals, compute_distributed_recycle_budget
 export advance_distributed_explicit_fv_step!, advance_distributed_imex_step!, build_distributed_moving_voronoi_step
 export VTK_CELL_TYPE_POLYHEDRON, write_vtkhdf_polyhedra, write_vtkhdf_polyhedra_parallel
 export PerturbationSpec, MeshInitSpec, BodySpec, ActiveSetRunSpec, SolverSpec, OutputSpec

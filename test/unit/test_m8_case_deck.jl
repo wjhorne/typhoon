@@ -1,3 +1,4 @@
+using CUDA
 using Test
 using Typhoon
 
@@ -16,6 +17,7 @@ using Typhoon
         @test c.turbulence isa NoTurbulenceModel
         @test c.wall_bc isa SlipAdiabaticWallBC
         @test c.open_bc isa UniformOpenBC
+        @test c.resolution === nothing
         @test isempty(c.bodies)
     end
 
@@ -283,7 +285,240 @@ using Typhoon
         @test_throws ArgumentError parse_case_toml("[[bodies]]\ntype = \"sphere\"\nradius = -0.1\n")
         @test_throws ArgumentError parse_case_toml("[[bodies]]\ntype = \"plane\"\npoint = [0,0,0]\nnormal = [0,1,0]\nmotion = \"6dof\"\n")
         @test_throws ArgumentError parse_case_toml("[turbulence]\nmodel = \"smagorinsky\"\n")
+        @test_throws ArgumentError parse_case_toml("[resolution]\npreset = \"rans\"\n")
+        @test_throws ArgumentError parse_case_toml("[resolution]\nunknown_knob = 1\n")
+        @test_throws ArgumentError parse_case_toml("[resolution]\nbase_flow_tol = 0.0\n")
+        @test_throws ArgumentError parse_case_toml("[resolution]\nbl_cells = 0\n")
+        @test_throws ArgumentError parse_case_toml("[resolution]\nfeature_cells = -2\n")
+        @test_throws ArgumentError parse_case_toml("[resolution]\nwake_decay = -0.01\n")
+        @test_throws ArgumentError parse_case_toml("[resolution]\nmax_cells = 0\n")
+        @test_throws ArgumentError parse_case_toml("[resolution]\nh_min = -1.0\n")
+        @test_throws ArgumentError parse_case_toml("[resolution]\nh_min = 0.2\nh_max = 0.1\n")
+        @test_throws ArgumentError parse_case_toml("[resolution]\nwall_model = \"yes\"\n")
         @test_throws ArgumentError load_case_toml("/nonexistent/path/missing_case.toml")
+    end
+
+    @testset "Phase 5 [resolution] TOML Block & Driver Integration" begin
+        c_wmles_visc = parse_case_toml("""
+        [fluid]
+        mu = 1.0e-4
+
+        [resolution]
+        preset = "wmles"
+        """)
+        @test c_wmles_visc.resolution isa ResolutionConfig
+        @test c_wmles_visc.resolution.base_flow_tol == 1.0e-3
+        @test c_wmles_visc.resolution.wall_model == true
+        @test c_wmles_visc.resolution.bl_cells == Int32(12)
+        @test c_wmles_visc.resolution.shock_capturing == true
+        @test c_wmles_visc.resolution.feature_cells == Int32(6)
+        @test c_wmles_visc.resolution.wake_decay == 0.03
+        @test c_wmles_visc.resolution.sgs_model == true
+        @test c_wmles_visc.resolution.max_cells == Int64(3_000_000)
+        @test c_wmles_visc.turbulence isa WALESGSModel
+        @test c_wmles_visc.wall_bc isa AlgebraicWMLESWallBC
+        @test c_wmles_visc.active_set.config.eps_grow == 1.0e-3
+        @test c_wmles_visc.active_set.config.growth_rate == 0.20
+
+        c_wmles_inviscid = parse_case_toml("""
+        [fluid]
+        mu = 0.0
+
+        [resolution]
+        preset = "wmles"
+        """)
+        @test c_wmles_inviscid.wall_bc isa SlipAdiabaticWallBC
+        @test c_wmles_inviscid.turbulence isa WALESGSModel
+
+        c_dns_visc = parse_case_toml("""
+        [fluid]
+        mu = 1.0e-4
+
+        [resolution]
+        preset = "dns"
+        """)
+        @test c_dns_visc.resolution isa ResolutionConfig
+        @test c_dns_visc.resolution.base_flow_tol == 1.0e-4
+        @test c_dns_visc.resolution.wall_model == false
+        @test c_dns_visc.resolution.bl_cells == Int32(32)
+        @test c_dns_visc.resolution.shock_capturing == false
+        @test c_dns_visc.resolution.feature_cells == Int32(16)
+        @test c_dns_visc.resolution.wake_decay == 0.0
+        @test c_dns_visc.resolution.sgs_model == false
+        @test c_dns_visc.resolution.max_cells == Int64(3_000_000)
+        @test c_dns_visc.turbulence isa NoTurbulenceModel
+        @test c_dns_visc.wall_bc isa NoSlipAdiabaticWallBC
+        @test c_dns_visc.active_set.config.eps_grow == 1.0e-4
+
+        c_override = parse_case_toml("""
+        [fluid]
+        mu = 2.0e-4
+
+        [wall]
+        type = "slip"
+
+        [turbulence]
+        model = "none"
+
+        [active_set]
+        h0 = 0.04
+        growth_rate = 0.28
+        eps_grow = 2.5e-3
+
+        [resolution]
+        preset = "wmles"
+        base_flow_tol = 5.0e-4
+        wall_model = false
+        bl_cells = 20
+        shock_capturing = false
+        feature_cells = 10
+        wake_decay = 0.015
+        sgs_model = true
+        max_cells = 120000
+        h_min = 0.005
+        h_max = 0.5
+        """)
+        @test c_override.resolution.base_flow_tol == 5.0e-4
+        @test c_override.resolution.wall_model == false
+        @test c_override.resolution.bl_cells == Int32(20)
+        @test c_override.resolution.shock_capturing == false
+        @test c_override.resolution.feature_cells == Int32(10)
+        @test c_override.resolution.wake_decay == 0.015
+        @test c_override.resolution.sgs_model == true
+        @test c_override.resolution.max_cells == Int64(120_000)
+        @test c_override.resolution.h_min == 0.005
+        @test c_override.resolution.h_max == 0.5
+        @test c_override.wall_bc isa SlipAdiabaticWallBC
+        @test c_override.turbulence isa NoTurbulenceModel
+        @test c_override.active_set.config.growth_rate == 0.28
+        @test c_override.active_set.config.eps_grow == 2.5e-3
+
+        backends = Any[CPU()]
+        if CUDA.functional()
+            CUDA.allowscalar(false)
+            push!(backends, CUDABackend())
+        end
+        for backend in backends
+            deck_res_active = """
+            [simulation]
+            name = "phase5_resolution_active"
+            max_steps = 3
+            cfl = 0.35
+            max_planes = 64
+            max_vertices = 256
+
+            [fluid]
+            gamma = 1.4
+            R_gas = 1.0
+            mu = 0.0
+
+            [ambient]
+            rho = 1.0
+            p = 1.0
+            mach = 2.0
+
+            [domain]
+            type = "unbounded_slab"
+            zmin = 0.0
+            zmax = 0.06
+            z_tag = "periodic"
+
+            [[bodies]]
+            name = "cyl"
+            type = "cylinder"
+            center = [0.0, 0.0, 0.03]
+            axis = [0.0, 0.0, 1.0]
+            radius = 0.16
+            motion = "static"
+            wall_bc = "slip"
+
+            [active_set]
+            enabled = true
+            h0 = 0.06
+            h_max = 0.25
+            collar_layers = 3
+            adapt_every = 1
+
+            [resolution]
+            preset = "wmles"
+            base_flow_tol = 1.0e-3
+            feature_cells = 6
+            wake_decay = 0.03
+            sgs_model = false
+            max_cells = 220
+            h_min = 0.02
+            h_max = 0.25
+
+            [solver]
+            scheme = "imex"
+            pcg_rtol = 1.0e-8
+            pcg_max_iters = 200
+
+            [output]
+            log_every = 0
+            """
+            res_act = run_simulation!(parse_case_toml(deck_res_active); backend = backend, verbose = false)
+            @test res_act.steps_completed == 3
+            @test res_act.n_cells <= 220
+            @test res_act.budget_scale >= 1.0
+            @test isfinite(res_act.peak_pressure) && res_act.peak_pressure > 1.0
+
+            deck_res_bounded = """
+            [simulation]
+            name = "phase5_resolution_bounded"
+            max_steps = 2
+            cfl = 0.35
+
+            [fluid]
+            gamma = 1.4
+            R_gas = 1.0
+            mu = 1.0e-3
+
+            [ambient]
+            rho = 1.0
+            p = 1.0
+            u = 0.1
+
+            [ambient.perturbation]
+            type = "gaussian_pressure"
+            center = [0.5, 0.5, 0.5]
+            radius = 0.2
+            amplitude = 0.25
+
+            [domain]
+            type = "periodic_box"
+            xmin = 0.0
+            xmax = 1.0
+            ymin = 0.0
+            ymax = 1.0
+            zmin = 0.0
+            zmax = 1.0
+
+            [domain.mesh]
+            nx = 4
+            ny = 4
+            nz = 4
+            jitter = 0.1
+            seed = 11
+
+            [active_set]
+            enabled = false
+
+            [resolution]
+            preset = "wmles"
+            max_cells = 20
+
+            [solver]
+            scheme = "explicit"
+
+            [output]
+            log_every = 0
+            """
+            res_bnd = run_simulation!(parse_case_toml(deck_res_bounded); backend = backend, verbose = false)
+            @test res_bnd.steps_completed == 2
+            @test res_bnd.n_cells == 64
+            @test res_bnd.budget_scale > 1.0
+        end
     end
 
     @testset "Shipped Example Decks Validate Cleanly" begin

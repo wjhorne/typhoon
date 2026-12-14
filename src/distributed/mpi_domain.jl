@@ -2242,3 +2242,130 @@ function build_distributed_moving_voronoi_step(
         max_gcl_residual = max_gcl_residual,
     )
 end
+
+"""
+    compute_resolution_field!(field, state, mesh::DistributedVoronoiMesh, eos, base_flow, domain, sdf, config; prim=nothing, grads=nothing, mu_t=nothing, face_wn=nothing, wall_bc=NoSlipAdiabaticWallBC(), update_hysteresis=true, global_max_cells=nothing) -> ResolutionField
+
+Evaluate the `L_ref`-free physics-driven resolution metric across MPI ranks on a
+`DistributedVoronoiMesh`. All cross-rank exchanges (`prim`, `grads`, wall BL
+sweeps, Bellman-Ford Lipschitz gradation, `U_scale`, global `N_pred`, and global
+`budget_scale`) execute strictly on the Julia side via `MPI.jl`, matching single-rank
+execution to machine precision.
+"""
+function compute_resolution_field!(
+    field::ResolutionField,
+    state::EulerState,
+    mesh::DistributedVoronoiMesh,
+    eos::IdealGasEOS,
+    base_flow::BaseFlowState,
+    domain::AbstractDomain,
+    sdf::AbstractFluidSDF,
+    config::ResolutionConfig;
+    prim::Union{Nothing, PrimitiveState} = nothing,
+    grads::Union{Nothing, PrimitiveGradients} = nothing,
+    mu_t::Union{Nothing, AbstractVector{Float64}} = nothing,
+    face_wn::Union{Nothing, AbstractVector{Float64}} = nothing,
+    wall_bc::AbstractWallBC = NoSlipAdiabaticWallBC(),
+    update_hysteresis::Bool = true,
+    global_max_cells::Union{Nothing, Real} = nothing,
+)
+    halo = mesh.halo
+    graph = mesh.graph
+    n_faces = Int(graph.n_faces)
+    backend = KernelAbstractions.get_backend(mesh.gen_x)
+    wn_arr = face_wn === nothing ? zeros_device(backend, Float64, max(n_faces, 1)) : face_wn
+    zero_disp = zeros_device(backend, Float64, max(Int(halo.n_total), 1))
+    empty_pcg = PCGResult(true, Int32(0), 0.0, 0.0, 0.0)
+    empty_topo = FaceTopologyStats(
+        Int32(n_faces), Int32(n_faces), Int32(n_faces),
+        Int32(n_faces), Int32(0), Int32(0), Int32(0), Int32(0),
+    )
+    step_view = MovingVoronoiStep(
+        1.0,
+        mesh.gen_x, mesh.gen_y, mesh.gen_z,
+        mesh.gen_x, mesh.gen_y, mesh.gen_z,
+        mesh.gen_x, mesh.gen_y, mesh.gen_z,
+        zero_disp, zero_disp, zero_disp,
+        mesh.volume, mesh.volume, mesh.volume,
+        mesh.centroid_x, mesh.centroid_y, mesh.centroid_z,
+        graph,
+        wn_arr,
+        wn_arr,
+        mesh.face_dist,
+        0.0,
+        empty_pcg,
+        empty_topo,
+    )
+    return compute_resolution_field!(
+        field,
+        state,
+        step_view,
+        eos,
+        base_flow,
+        domain,
+        sdf,
+        config;
+        prim = prim,
+        grads = grads,
+        mu_t = mu_t,
+        wall_bc = wall_bc,
+        update_hysteresis = update_hysteresis,
+        halo = halo,
+        comm = halo.comm,
+        n_owned = Int(halo.n_owned),
+        global_max_cells = global_max_cells,
+    )
+end
+
+"""
+    compute_distributed_recycle_budget(n_owned_local, n_pred_local, max_cells_per_rank, comm; global_max_cells=nothing, rebalance_threshold=1.15) -> NamedTuple
+
+Aggregate per-rank active cell counts and continuous predicted cell counts
+`N_pred` strictly on the Julia side via `MPI.jl`, returning per-rank generator
+recycling caps, global headroom, load imbalance ratio, and SFC rebalance trigger
+readiness for distributed active-set execution.
+"""
+function compute_distributed_recycle_budget(
+    n_owned_local::Integer,
+    n_pred_local::Real,
+    max_cells_per_rank::Integer,
+    comm::MPI.Comm;
+    global_max_cells::Union{Nothing, Integer} = nothing,
+    rebalance_threshold::Real = 1.15,
+)
+    max_cells_per_rank >= 1 || throw(ArgumentError("max_cells_per_rank must be >= 1."))
+    Float64(rebalance_threshold) > 1.0 || throw(ArgumentError("rebalance_threshold must be > 1."))
+
+    n_ranks = MPI.Comm_size(comm)
+    loc_i64 = Int64(n_owned_local)
+    n_owned_global = Int64(MPI.Allreduce(loc_i64, MPI.SUM, comm))
+    n_owned_max = Int64(MPI.Allreduce(loc_i64, MPI.MAX, comm))
+    n_pred_global = Float64(MPI.Allreduce(Float64(n_pred_local), MPI.SUM, comm))
+
+    cap_rank = Int64(max_cells_per_rank)
+    cap_global = global_max_cells === nothing ? cap_rank * Int64(n_ranks) : Int64(global_max_cells)
+    cap_global >= 1 || throw(ArgumentError("global_max_cells must be >= 1."))
+
+    mean_owned = Float64(n_owned_global) / Float64(max(n_ranks, 1))
+    imbalance_ratio = mean_owned > 0.0 ? Float64(n_owned_max) / mean_owned : 1.0
+    local_deficit = max(Int64(0), loc_i64 - cap_rank)
+    global_headroom = max(Int64(0), cap_global - n_owned_global)
+    any_over_cap = n_owned_max > cap_rank
+    needs_rebalance = (n_ranks > 1) && (any_over_cap || imbalance_ratio > Float64(rebalance_threshold))
+    per_rank_cap = min(cap_rank, cap_global)
+
+    return (
+        n_owned_local = loc_i64,
+        n_owned_global = n_owned_global,
+        n_owned_max = n_owned_max,
+        n_pred_local = Float64(n_pred_local),
+        n_pred_global = n_pred_global,
+        max_cells_per_rank = cap_rank,
+        max_cells_global = cap_global,
+        per_rank_cap = per_rank_cap,
+        local_deficit = local_deficit,
+        global_headroom = global_headroom,
+        imbalance_ratio = imbalance_ratio,
+        needs_rebalance = needs_rebalance,
+    )
+end

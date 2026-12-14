@@ -7,6 +7,7 @@ const ALLOWED_TOP_LEVEL_KEYS = Set([
     "wall",
     "bodies",
     "active_set",
+    "resolution",
     "solver",
     "turbulence",
     "output",
@@ -167,6 +168,20 @@ const ALLOWED_ACTIVE_SET_KEYS = Set([
     "bootstrap_region_radius",
     "L_ref",
     "U_ref",
+])
+
+const ALLOWED_RESOLUTION_KEYS = Set([
+    "preset",
+    "base_flow_tol",
+    "wall_model",
+    "bl_cells",
+    "shock_capturing",
+    "feature_cells",
+    "wake_decay",
+    "sgs_model",
+    "max_cells",
+    "h_min",
+    "h_max",
 ])
 
 const ALLOWED_SOLVER_KEYS = Set([
@@ -517,6 +532,7 @@ struct SimulationCase
     mesh::MeshInitSpec
     bodies::Vector{BodySpec}
     active_set::ActiveSetRunSpec
+    resolution::Union{Nothing, ResolutionConfig}
     solver::SolverSpec
     turbulence::AbstractTurbulenceModel
     wmles_T_filter::Float64
@@ -544,6 +560,7 @@ function SimulationCase(;
     mesh::MeshInitSpec = MeshInitSpec(),
     bodies::AbstractVector{BodySpec} = BodySpec[],
     active_set::Union{Nothing, ActiveSetRunSpec} = nothing,
+    resolution::Union{Nothing, ResolutionConfig} = nothing,
     solver::SolverSpec = SolverSpec(),
     turbulence::AbstractTurbulenceModel = NoTurbulenceModel(),
     wmles_T_filter::Real = 0.0,
@@ -609,6 +626,7 @@ function SimulationCase(;
         mesh,
         collect(BodySpec, bodies),
         resolved_as,
+        resolution,
         solver,
         turbulence,
         Float64(wmles_T_filter),
@@ -641,6 +659,7 @@ struct SimulationResult{ES <: EulerState}
     wall_seconds::Float64
     state::ES
     active_set::Union{Nothing, ActiveSetState}
+    budget_scale::Float64
 end
 
 function validate_allowed_keys(tbl::AbstractDict, allowed::Set{String}, section::AbstractString)
@@ -1039,6 +1058,66 @@ function parse_body_spec(body_tbl::AbstractDict, idx::Int)
     end
 end
 
+function parse_resolution_section(res_tbl::AbstractDict)
+    validate_allowed_keys(res_tbl, ALLOWED_RESOLUTION_KEYS, "resolution")
+    preset_raw = get(res_tbl, "preset", "wmles")
+    preset_raw isa AbstractString ||
+        throw(ArgumentError("Expected string value for resolution.preset, got $(typeof(preset_raw))."))
+    preset_str = lowercase(strip(preset_raw))
+    preset = if preset_str == "wmles"
+        :wmles
+    elseif preset_str == "dns"
+        :dns
+    else
+        throw(ArgumentError("Unsupported resolution.preset=$(repr(preset_str)). Expected \"wmles\" or \"dns\"."))
+    end
+
+    base_flow_tol = haskey(res_tbl, "base_flow_tol") ?
+        parse_float_value(res_tbl["base_flow_tol"], "resolution.base_flow_tol") : nothing
+    wall_model = haskey(res_tbl, "wall_model") ?
+        parse_bool_value(res_tbl["wall_model"], "resolution.wall_model") : nothing
+    bl_cells = haskey(res_tbl, "bl_cells") ?
+        parse_int_value(res_tbl["bl_cells"], "resolution.bl_cells") : nothing
+    shock_capturing = haskey(res_tbl, "shock_capturing") ?
+        parse_bool_value(res_tbl["shock_capturing"], "resolution.shock_capturing") : nothing
+    feature_cells = haskey(res_tbl, "feature_cells") ?
+        parse_int_value(res_tbl["feature_cells"], "resolution.feature_cells") : nothing
+    wake_decay = haskey(res_tbl, "wake_decay") ?
+        parse_float_value(res_tbl["wake_decay"], "resolution.wake_decay") : nothing
+    sgs_model = haskey(res_tbl, "sgs_model") ?
+        parse_bool_value(res_tbl["sgs_model"], "resolution.sgs_model") : nothing
+    max_cells = parse_int_value(get(res_tbl, "max_cells", 3_000_000), "resolution.max_cells")
+    h_min = parse_float_value(get(res_tbl, "h_min", 0.0), "resolution.h_min")
+    h_max = parse_float_value(get(res_tbl, "h_max", Inf), "resolution.h_max")
+
+    base_flow_tol === nothing || base_flow_tol > 0.0 ||
+        throw(ArgumentError("resolution.base_flow_tol must be > 0."))
+    bl_cells === nothing || bl_cells >= 1 ||
+        throw(ArgumentError("resolution.bl_cells must be >= 1."))
+    feature_cells === nothing || feature_cells >= 1 ||
+        throw(ArgumentError("resolution.feature_cells must be >= 1."))
+    wake_decay === nothing || wake_decay >= 0.0 ||
+        throw(ArgumentError("resolution.wake_decay must be >= 0."))
+    max_cells >= 1 || throw(ArgumentError("resolution.max_cells must be >= 1."))
+    h_min >= 0.0 || throw(ArgumentError("resolution.h_min must be >= 0."))
+    (h_max > 0.0 && h_max >= h_min) ||
+        throw(ArgumentError("resolution.h_max must be > 0 and >= resolution.h_min."))
+
+    return ResolutionConfig(
+        preset;
+        base_flow_tol = base_flow_tol,
+        wall_model = wall_model,
+        bl_cells = bl_cells,
+        shock_capturing = shock_capturing,
+        feature_cells = feature_cells,
+        wake_decay = wake_decay,
+        sgs_model = sgs_model,
+        max_cells = max_cells,
+        h_min = h_min,
+        h_max = h_max,
+    )
+end
+
 """
     parse_case_toml(toml_str::AbstractString) -> SimulationCase
 
@@ -1135,7 +1214,21 @@ function parse_case_toml(toml_str::AbstractString)
     dom_tbl isa AbstractDict || throw(ArgumentError("[domain] must be a table."))
     domain, mesh_spec = parse_domain_section(dom_tbl)
 
-    wall_bc = haskey(raw, "wall") ? parse_wall_bc_spec(raw["wall"], "wall") : SlipAdiabaticWallBC()
+    resolution_cfg = if haskey(raw, "resolution")
+        res_tbl = raw["resolution"]
+        res_tbl isa AbstractDict || throw(ArgumentError("[resolution] must be a table."))
+        parse_resolution_section(res_tbl)
+    else
+        nothing
+    end
+
+    wall_bc = if haskey(raw, "wall")
+        parse_wall_bc_spec(raw["wall"], "wall")
+    elseif resolution_cfg !== nothing && eos.mu > 0.0
+        resolution_cfg.wall_model ? AlgebraicWMLESWallBC() : NoSlipAdiabaticWallBC()
+    else
+        SlipAdiabaticWallBC()
+    end
 
     bodies = BodySpec[]
     if haskey(raw, "bodies")
@@ -1151,16 +1244,22 @@ function parse_case_toml(toml_str::AbstractString)
     as_tbl isa AbstractDict || throw(ArgumentError("[active_set] must be a table."))
     validate_allowed_keys(as_tbl, ALLOWED_ACTIVE_SET_KEYS, "active_set")
 
+    default_as_growth = resolution_cfg === nothing ? 0.25 : resolution_cfg.gradation_rate
+    default_as_hmax = (resolution_cfg !== nothing && isfinite(resolution_cfg.h_max)) ? resolution_cfg.h_max : 1.0
+    default_as_guard = resolution_cfg === nothing ? 2 : Int(resolution_cfg.guard_hops)
+    default_as_eps_grow = resolution_cfg === nothing ? 1.0e-3 : resolution_cfg.base_flow_tol
+    default_as_eps_prune = resolution_cfg === nothing ? 2.0e-4 : 0.2 * resolution_cfg.base_flow_tol
+
     as_enabled = parse_bool_value(get(as_tbl, "enabled", has_unbounded_axis(domain)), "active_set.enabled")
     as_cfg = ActiveSetConfig(
         h0 = parse_float_value(get(as_tbl, "h0", 0.05), "active_set.h0"),
-        growth_rate = parse_float_value(get(as_tbl, "growth_rate", 0.25), "active_set.growth_rate"),
-        h_max = parse_float_value(get(as_tbl, "h_max", 1.0), "active_set.h_max"),
+        growth_rate = parse_float_value(get(as_tbl, "growth_rate", default_as_growth), "active_set.growth_rate"),
+        h_max = parse_float_value(get(as_tbl, "h_max", default_as_hmax), "active_set.h_max"),
         collar_layers = parse_int_value(get(as_tbl, "collar_layers", 4), "active_set.collar_layers"),
-        guard_hops = parse_int_value(get(as_tbl, "guard_hops", 2), "active_set.guard_hops"),
+        guard_hops = parse_int_value(get(as_tbl, "guard_hops", default_as_guard), "active_set.guard_hops"),
         prune_deadband_hops = parse_int_value(get(as_tbl, "prune_deadband_hops", 2), "active_set.prune_deadband_hops"),
-        eps_grow = parse_float_value(get(as_tbl, "eps_grow", 1.0e-3), "active_set.eps_grow"),
-        eps_prune = parse_float_value(get(as_tbl, "eps_prune", 2.0e-4), "active_set.eps_prune"),
+        eps_grow = parse_float_value(get(as_tbl, "eps_grow", default_as_eps_grow), "active_set.eps_grow"),
+        eps_prune = parse_float_value(get(as_tbl, "eps_prune", default_as_eps_prune), "active_set.eps_prune"),
         prune_hyst_steps = parse_int_value(get(as_tbl, "prune_hyst_steps", 3), "active_set.prune_hyst_steps"),
         ambient_clip_factor = parse_float_value(get(as_tbl, "ambient_clip_factor", 1.35), "active_set.ambient_clip_factor"),
         ambient_clear_factor = parse_float_value(get(as_tbl, "ambient_clear_factor", 0.80), "active_set.ambient_clear_factor"),
@@ -1254,7 +1353,8 @@ function parse_case_toml(toml_str::AbstractString)
     turb_tbl isa AbstractDict || throw(ArgumentError("[turbulence] must be a table."))
     validate_allowed_keys(turb_tbl, ALLOWED_TURBULENCE_KEYS, "turbulence")
 
-    tmodel_str = lowercase(strip(String(get(turb_tbl, "model", "none"))))
+    default_tmodel = resolution_cfg === nothing ? "none" : (resolution_cfg.sgs_model ? "wale" : "none")
+    tmodel_str = lowercase(strip(String(get(turb_tbl, "model", default_tmodel))))
     turb_model = if tmodel_str == "none"
         NoTurbulenceModel()
     elseif tmodel_str == "wale"
@@ -1302,6 +1402,7 @@ function parse_case_toml(toml_str::AbstractString)
         mesh = mesh_spec,
         bodies = bodies,
         active_set = active_set_spec,
+        resolution = resolution_cfg,
         solver = solver_spec,
         turbulence = turb_model,
         wmles_T_filter = wmles_tf,
@@ -1852,6 +1953,18 @@ function domain_has_solid_wall(domain::AbstractDomain)
         domain.tag_zmax == FACE_SOLID_WALL
 end
 
+function build_case_base_flow(case::SimulationCase, rb_states::Vector{RigidBody6DOF})
+    max_body_speed = 0.0
+    for rb in rb_states
+        spd = sqrt(rb.vel[1]^2 + rb.vel[2]^2 + rb.vel[3]^2)
+        if spd > max_body_speed
+            max_body_speed = spd
+        end
+    end
+    amb = case.ambient_state
+    return BaseFlowState(amb[1], amb[2], amb[3], amb[4], amb[5]; max_body_speed = max_body_speed)
+end
+
 function format_step_number(step::Int)
     s = string(step)
     return length(s) >= 6 ? s : ("0"^(6 - length(s)) * s)
@@ -1970,6 +2083,9 @@ function run_simulation_single_rank!(
     peak_p = case.ambient_state[5]
     peak_mut = 0.0
     last_mu_t = nothing
+    res_field = case.resolution === nothing ? nothing : ResolutionField(backend, n_cells)
+    last_budget_scale = 1.0
+    evaluated_resolution = false
 
     static_step_cache = (!use_active && eff_motion === :static && !has_moving_body) ? step0 : nothing
     fv_ws = ExplicitFVWorkspace(backend, n_cells, Int(step0.graph_mid.n_faces))
@@ -2196,16 +2312,45 @@ function run_simulation_single_rank!(
         sdf_cur = build_composite_sdf(case.bodies, rb_states)
 
         if use_active && case.active_set.adapt_every > 0 && (step_idx % case.active_set.adapt_every == 0)
-            state, _ = adapt_active_set!(
-                active, state, case.eos, ref_as, case.domain, sdf_cur, case.active_set.config;
-                enable_spawn = case.active_set.enable_spawn,
-                enable_prune = case.active_set.enable_prune,
-                enable_sliver_cull = case.active_set.enable_sliver_cull,
-                enable_body_refine = case.active_set.enable_body_refine,
-                enable_far_coarsen = case.active_set.enable_far_coarsen,
-                max_planes = case.max_planes,
-                max_vertices = case.max_vertices,
-            )
+            if case.resolution !== nothing
+                step_adapt = (eff_motion === :static && !has_moving_body) ?
+                    step_geom :
+                    build_active_static_step(active, 1.0, case.domain; sdf = sdf_cur, max_planes = case.max_planes, max_vertices = case.max_vertices)
+                base_flow_cur = build_case_base_flow(case, rb_states)
+                compute_resolution_field!(
+                    res_field, state, step_adapt, case.eos, base_flow_cur, case.domain, sdf_cur, case.resolution;
+                    mu_t = last_mu_t,
+                    wall_bc = wall_bc_step,
+                )
+                last_budget_scale = res_field.budget_scale
+                evaluated_resolution = true
+                state, _ = adapt_active_set!(
+                    active, state, case.eos, ref_as, case.domain, sdf_cur, case.active_set.config;
+                    step = step_adapt,
+                    res_config = case.resolution,
+                    res_field = res_field,
+                    max_cells = case.resolution.max_cells,
+                    enable_spawn = case.active_set.enable_spawn,
+                    enable_prune = case.active_set.enable_prune,
+                    enable_sliver_cull = case.active_set.enable_sliver_cull,
+                    enable_body_refine = false,
+                    enable_interior_split = true,
+                    enable_far_coarsen = case.active_set.enable_far_coarsen,
+                    max_planes = case.max_planes,
+                    max_vertices = case.max_vertices,
+                )
+            else
+                state, _ = adapt_active_set!(
+                    active, state, case.eos, ref_as, case.domain, sdf_cur, case.active_set.config;
+                    enable_spawn = case.active_set.enable_spawn,
+                    enable_prune = case.active_set.enable_prune,
+                    enable_sliver_cull = case.active_set.enable_sliver_cull,
+                    enable_body_refine = case.active_set.enable_body_refine,
+                    enable_far_coarsen = case.active_set.enable_far_coarsen,
+                    max_planes = case.max_planes,
+                    max_vertices = case.max_vertices,
+                )
+            end
             gen_x = active.gen_x
             gen_y = active.gen_y
             gen_z = active.gen_z
@@ -2238,6 +2383,16 @@ function run_simulation_single_rank!(
         build_static_voronoi_step(gen_x, gen_y, gen_z, 1.0, case.domain; sdf = sdf_cur, max_planes = case.max_planes, max_vertices = case.max_vertices)
     totf = compute_conserved_totals(state, step_final.vol_mid)
     final_totals = (totf.mass, totf.mom_x, totf.mom_y, totf.mom_z, totf.energy)
+
+    if case.resolution !== nothing && (!evaluated_resolution || !use_active) && n_final > 0
+        base_flow_final = build_case_base_flow(case, rb_states)
+        compute_resolution_field!(
+            res_field, state, step_final, case.eos, base_flow_final, case.domain, sdf_cur, case.resolution;
+            mu_t = last_mu_t,
+            wall_bc = resolve_effective_wall_bc(case, rb_states),
+        )
+        last_budget_scale = res_field.budget_scale
+    end
 
     if case.output.write_final_vtkhdf
         fname = joinpath(case.output.directory, "$(case.output.prefix)_final.vtkhdf")
@@ -2273,6 +2428,7 @@ function run_simulation_single_rank!(
         wall_s,
         state,
         active,
+        last_budget_scale,
     )
 end
 
@@ -2561,6 +2717,18 @@ function run_simulation_distributed!(
     totf = compute_distributed_conserved_totals(state, mesh_cur.volume, Int(mesh_cur.halo.n_owned), comm)
     final_totals = (totf.mass, totf.mom_x, totf.mom_y, totf.mom_z, totf.energy)
 
+    last_budget_scale = 1.0
+    if case.resolution !== nothing
+        res_field_dist = ResolutionField(backend, Int(mesh_cur.halo.n_total))
+        base_flow_final = build_case_base_flow(case, rb_states)
+        compute_resolution_field!(
+            res_field_dist, state, mesh_cur, case.eos, base_flow_final, case.domain, sdf_cur, case.resolution;
+            mu_t = last_mu_t,
+            wall_bc = resolve_effective_wall_bc(case, rb_states),
+        )
+        last_budget_scale = res_field_dist.budget_scale
+    end
+
     if case.output.write_final_vtkhdf
         fname = joinpath(case.output.directory, "$(case.output.prefix)_final.vtkhdf")
         extra = (case.output.include_mu_t && last_mu_t !== nothing) ? (mu_t = last_mu_t,) : NamedTuple()
@@ -2599,6 +2767,7 @@ function run_simulation_distributed!(
         wall_s,
         state,
         nothing,
+        last_budget_scale,
     )
 end
 

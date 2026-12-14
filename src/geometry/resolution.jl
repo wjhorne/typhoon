@@ -610,25 +610,47 @@ end
 end
 
 """
-    detect_mesh_dimension(gen_x, gen_y, gen_z, domain) -> (dim::Int32, slab_thickness::Float64, slab_axis::Int32)
+    detect_mesh_dimension(gen_x, gen_y, gen_z, domain; n_owned=length(gen_x), comm=nothing) -> (dim::Int32, slab_thickness::Float64, slab_axis::Int32)
 
 Determine in an `L_ref`-free, scale-invariant manner whether the generator cloud
 is a 1-layer extruded 2D slab (`dim = 2`, returning the finite extruded thickness
 `slab_thickness` and axis index `1|2|3`) or a full 3D discretization (`dim = 3`,
-`slab_thickness = 1.0`, `slab_axis = 0`).
+`slab_thickness = 1.0`, `slab_axis = 0`). When `comm` is provided, reduces
+coordinate extrema globally across MPI ranks so all ranks agree identically.
 """
 function detect_mesh_dimension(
     gen_x::AbstractVector{Float64},
     gen_y::AbstractVector{Float64},
     gen_z::AbstractVector{Float64},
-    domain::AbstractDomain,
+    domain::AbstractDomain;
+    n_owned::Integer = length(gen_x),
+    comm::Union{Nothing, MPI.Comm} = nothing,
 )
-    n = length(gen_x)
-    n <= 1 && return (Int32(3), 1.0, Int32(0))
-
-    span_x = Float64(maximum(gen_x)) - Float64(minimum(gen_x))
-    span_y = Float64(maximum(gen_y)) - Float64(minimum(gen_y))
-    span_z = Float64(maximum(gen_z)) - Float64(minimum(gen_z))
+    n_eff = min(max(Int(n_owned), 0), length(gen_x))
+    if comm === nothing
+        n_eff <= 1 && return (Int32(3), 1.0, Int32(0))
+        span_x = Float64(maximum(view(gen_x, 1:n_eff))) - Float64(minimum(view(gen_x, 1:n_eff)))
+        span_y = Float64(maximum(view(gen_y, 1:n_eff))) - Float64(minimum(view(gen_y, 1:n_eff)))
+        span_z = Float64(maximum(view(gen_z, 1:n_eff))) - Float64(minimum(view(gen_z, 1:n_eff)))
+    else
+        n_global = Int64(MPI.Allreduce(Int64(n_eff), MPI.SUM, comm))
+        n_global <= 1 && return (Int32(3), 1.0, Int32(0))
+        loc_min = n_eff > 0 ? Float64[
+            Float64(minimum(view(gen_x, 1:n_eff))),
+            Float64(minimum(view(gen_y, 1:n_eff))),
+            Float64(minimum(view(gen_z, 1:n_eff))),
+        ] : Float64[Inf, Inf, Inf]
+        loc_max = n_eff > 0 ? Float64[
+            Float64(maximum(view(gen_x, 1:n_eff))),
+            Float64(maximum(view(gen_y, 1:n_eff))),
+            Float64(maximum(view(gen_z, 1:n_eff))),
+        ] : Float64[-Inf, -Inf, -Inf]
+        glob_min = MPI.Allreduce(loc_min, MPI.MIN, comm)
+        glob_max = MPI.Allreduce(loc_max, MPI.MAX, comm)
+        span_x = glob_max[1] - glob_min[1]
+        span_y = glob_max[2] - glob_min[2]
+        span_z = glob_max[3] - glob_min[3]
+    end
 
     if !is_unbounded_z(domain)
         lz = domain.zmax - domain.zmin
@@ -719,12 +741,13 @@ end
 end
 
 """
-    compute_existence_sensor!(sensor_S, prim, grads, volumes, eos, base_flow, dim, slab_thickness; scratch=nothing, u_scale_override=0.0) -> (sensor_S, u_scale)
+    compute_existence_sensor!(sensor_S, prim, grads, volumes, eos, base_flow, dim, slab_thickness; scratch=nothing, u_scale_override=0.0, n_owned=length(sensor_S), comm=nothing) -> (sensor_S, u_scale)
 
 Evaluate the strictly `L_ref`-free dimensionless existence sensor `S_i` on-device:
 `S_i = max(|p - p_b|/p_b, |p - p_b|/(rho_b U_scale^2), ||u - u_b||/U_scale, ||omega - omega_b||*h_i/U_scale, |s - s_b|/c_p, |rho - rho_b|/rho_b)`
 with `U_scale = max(||u_b||, max_body_speed, max_i ||u_i - u_b||)`, falling back
-to the ambient sound speed `c_b` for quiescent / pure-acoustic states.
+to the ambient sound speed `c_b` for quiescent / pure-acoustic states. When
+`comm` is provided, reduces `max_i ||u_i - u_b||` globally across MPI ranks.
 """
 function compute_existence_sensor!(
     sensor_S::AbstractVector{Float64},
@@ -737,11 +760,13 @@ function compute_existence_sensor!(
     slab_thickness::Float64;
     scratch::Union{Nothing, AbstractVector{Float64}} = nothing,
     u_scale_override::Float64 = 0.0,
+    n_owned::Integer = length(sensor_S),
+    comm::Union{Nothing, MPI.Comm} = nothing,
 )
-    n_cells = length(sensor_S)
+    n_cells = min(max(Int(n_owned), 0), length(sensor_S))
     c_base = eos_sound_speed(eos, base_flow.rho, base_flow.p)
     u_base_mag = sqrt(base_flow.u^2 + base_flow.v^2 + base_flow.w^2)
-    if n_cells == 0
+    if n_cells == 0 && comm === nothing
         u_kin = max(u_base_mag, base_flow.max_body_speed)
         u_scale = u_scale_override > 0.0 ? u_scale_override : (u_kin > 1.0e-12 * c_base ? u_kin : c_base)
         return (sensor_S, u_scale)
@@ -751,30 +776,39 @@ function compute_existence_sensor!(
     if u_scale_override > 0.0
         u_scale = u_scale_override
     else
-        du_buf = scratch === nothing ? allocate_device(backend, Float64, n_cells) : scratch
-        velocity_perturbation_sq_kernel!(backend)(
-            du_buf,
-            prim.u, prim.v, prim.w,
-            base_flow.u, base_flow.v, base_flow.w;
-            ndrange = n_cells,
-        )
-        max_du = sqrt(max(Float64(maximum(du_buf)), 0.0))
+        max_du = if n_cells > 0
+            du_buf = scratch === nothing ? allocate_device(backend, Float64, n_cells) : scratch
+            velocity_perturbation_sq_kernel!(backend)(
+                du_buf,
+                prim.u, prim.v, prim.w,
+                base_flow.u, base_flow.v, base_flow.w;
+                ndrange = n_cells,
+            )
+            sqrt(max(Float64(maximum(view(du_buf, 1:n_cells))), 0.0))
+        else
+            0.0
+        end
+        if comm !== nothing
+            max_du = Float64(MPI.Allreduce(max_du, MPI.MAX, comm))
+        end
         u_kin = max(max(u_base_mag, base_flow.max_body_speed), max_du)
         u_scale = u_kin > 1.0e-12 * c_base ? u_kin : c_base
     end
 
-    compute_existence_sensor_kernel!(backend)(
-        sensor_S,
-        prim.rho, prim.u, prim.v, prim.w, prim.p,
-        grads.du_dy, grads.du_dz, grads.dv_dx, grads.dv_dz, grads.dw_dx, grads.dw_dy,
-        volumes,
-        base_flow,
-        1.0 / eos.gamma,
-        u_scale,
-        dim,
-        slab_thickness;
-        ndrange = n_cells,
-    )
+    if n_cells > 0
+        compute_existence_sensor_kernel!(backend)(
+            sensor_S,
+            prim.rho, prim.u, prim.v, prim.w, prim.p,
+            grads.du_dy, grads.du_dz, grads.dv_dx, grads.dv_dz, grads.dw_dx, grads.dw_dy,
+            volumes,
+            base_flow,
+            1.0 / eos.gamma,
+            u_scale,
+            dim,
+            slab_thickness;
+            ndrange = n_cells,
+        )
+    end
     return (sensor_S, u_scale)
 end
 
@@ -1133,12 +1167,13 @@ end
 end
 
 """
-    compute_bl_thickness!(field, prim, grads, step, eos, domain, sdf, u_scale, dim, slab_thickness; wall_bc=NoSlipAdiabaticWallBC(), max_sweeps=256)
+    compute_bl_thickness!(field, prim, grads, step, eos, domain, sdf, u_scale, dim, slab_thickness; wall_bc=NoSlipAdiabaticWallBC(), max_sweeps=256, halo=nothing, comm=nothing)
 
 Compute on-device wall distance `phi_wall`, wall curvature radius `wall_rw`,
 viscous length `l_nu`, and local boundary-layer thickness `delta_bl` via outward
 wall-connected rotational labeling along `+grad(phi)` followed by inward CSR
-`max(phi)` propagation along `-grad(phi)`.
+`max(phi)` propagation along `-grad(phi)`. Supports Julia-side MPI halo
+synchronization when `halo` and/or `comm` are provided.
 """
 function compute_bl_thickness!(
     field::ResolutionField,
@@ -1153,10 +1188,15 @@ function compute_bl_thickness!(
     slab_thickness::Float64;
     wall_bc::AbstractWallBC = NoSlipAdiabaticWallBC(),
     max_sweeps::Integer = 256,
+    halo = nothing,
+    comm::Union{Nothing, MPI.Comm} = nothing,
 )
     graph = step.graph_mid
     n_cells = Int(graph.n_cells)
-    n_cells == 0 && return field
+    active_comm = comm !== nothing ? comm : (halo !== nothing ? halo.comm : nothing)
+    if n_cells == 0 && active_comm === nothing
+        return field
+    end
     backend = KernelAbstractions.get_backend(field.h_target)
 
     is_wall_adj = field.scratch_a
@@ -1165,106 +1205,144 @@ function compute_bl_thickness!(
     wall_conn_b = field.h_tan_grad
     changed_buf = field.dn_raw
 
-    compute_wall_observables_kernel!(backend)(
-        field.phi_wall,
-        field.wall_rw,
-        field.wall_gx,
-        field.wall_gy,
-        field.wall_gz,
-        field.l_nu,
-        is_wall_adj,
-        is_rot_bl,
-        prim.rho, prim.u, prim.v, prim.w, prim.p, prim.T,
-        grads.du_dy, grads.du_dz, grads.dv_dx, grads.dv_dz, grads.dw_dx, grads.dw_dy,
-        step.vol_mid,
-        step.centroid_x_mid, step.centroid_y_mid, step.centroid_z_mid,
-        graph.cell_face_offsets, graph.cell_face_ids,
-        graph.face_tag, graph.face_nx, graph.face_ny, graph.face_nz,
-        graph.face_cx, graph.face_cy, graph.face_cz,
-        step.face_wn,
-        domain,
-        sdf,
-        eos,
-        wall_bc,
-        u_scale,
-        dim,
-        slab_thickness;
-        ndrange = n_cells,
-    )
+    if n_cells > 0
+        compute_wall_observables_kernel!(backend)(
+            field.phi_wall,
+            field.wall_rw,
+            field.wall_gx,
+            field.wall_gy,
+            field.wall_gz,
+            field.l_nu,
+            is_wall_adj,
+            is_rot_bl,
+            prim.rho, prim.u, prim.v, prim.w, prim.p, prim.T,
+            grads.du_dy, grads.du_dz, grads.dv_dx, grads.dv_dz, grads.dw_dx, grads.dw_dy,
+            step.vol_mid,
+            step.centroid_x_mid, step.centroid_y_mid, step.centroid_z_mid,
+            graph.cell_face_offsets, graph.cell_face_ids,
+            graph.face_tag, graph.face_nx, graph.face_ny, graph.face_nz,
+            graph.face_cx, graph.face_cy, graph.face_cz,
+            step.face_wn,
+            domain,
+            sdf,
+            eos,
+            wall_bc,
+            u_scale,
+            dim,
+            slab_thickness;
+            ndrange = n_cells,
+        )
 
-    seed_wall_connection_kernel!(backend)(
-        wall_conn_a,
-        is_wall_adj,
-        is_rot_bl;
-        ndrange = n_cells,
-    )
+        seed_wall_connection_kernel!(backend)(
+            wall_conn_a,
+            is_wall_adj,
+            is_rot_bl;
+            ndrange = n_cells,
+        )
+    end
 
-    if Float64(maximum(wall_conn_a)) < 0.5
+    if halo !== nothing
+        exchange_packed_halos!((field.phi_wall, field.wall_gx, field.wall_gy, field.wall_gz, is_rot_bl), halo)
+    end
+
+    has_seed = n_cells > 0 ? Float64(maximum(view(wall_conn_a, 1:n_cells))) : 0.0
+    if active_comm !== nothing
+        has_seed = Float64(MPI.Allreduce(has_seed, MPI.MAX, active_comm))
+    end
+    if has_seed < 0.5
         fill!(field.delta_bl, 0.0)
         return field
     end
 
-    n_sweeps = min(max(Int(max_sweeps), 16), max(n_cells, 16))
+    n_global = active_comm === nothing ? n_cells : Int(MPI.Allreduce(Int64(n_cells), MPI.SUM, active_comm))
+    n_sweeps = min(max(Int(max_sweeps), 16), max(n_global, 16))
     src_conn = wall_conn_a
     dst_conn = wall_conn_b
     for _ in 1:n_sweeps
-        bl_outward_connect_sweep_kernel!(backend)(
-            dst_conn,
-            changed_buf,
-            src_conn,
-            is_rot_bl,
-            field.phi_wall,
-            field.wall_gx, field.wall_gy, field.wall_gz,
-            step.gen_x_mid, step.gen_y_mid, step.gen_z_mid,
-            step.centroid_x_mid, step.centroid_y_mid, step.centroid_z_mid,
-            graph.cell_face_offsets, graph.cell_face_ids, graph.cell_face_sign,
-            graph.face_owner, graph.face_neighbor, graph.face_tag,
-            graph.face_nx, graph.face_ny, graph.face_nz,
-            step.face_dist;
-            ndrange = n_cells,
-        )
+        if halo !== nothing
+            exchange_halo!(src_conn, halo)
+        end
+        if n_cells > 0
+            bl_outward_connect_sweep_kernel!(backend)(
+                dst_conn,
+                changed_buf,
+                src_conn,
+                is_rot_bl,
+                field.phi_wall,
+                field.wall_gx, field.wall_gy, field.wall_gz,
+                step.gen_x_mid, step.gen_y_mid, step.gen_z_mid,
+                step.centroid_x_mid, step.centroid_y_mid, step.centroid_z_mid,
+                graph.cell_face_offsets, graph.cell_face_ids, graph.cell_face_sign,
+                graph.face_owner, graph.face_neighbor, graph.face_tag,
+                graph.face_nx, graph.face_ny, graph.face_nz,
+                step.face_dist;
+                ndrange = n_cells,
+            )
+        end
         src_conn, dst_conn = dst_conn, src_conn
-        if Float64(maximum(changed_buf)) < 0.5
+        chg = n_cells > 0 ? Float64(maximum(view(changed_buf, 1:n_cells))) : 0.0
+        if active_comm !== nothing
+            chg = Float64(MPI.Allreduce(chg, MPI.MAX, active_comm))
+        end
+        if chg < 0.5
             break
         end
     end
 
+    if halo !== nothing
+        exchange_halo!(src_conn, halo)
+    end
+
     delta_src = field.delta_bl
     delta_dst = dst_conn
-    init_bl_delta_kernel!(backend)(
-        delta_src,
-        src_conn,
-        field.phi_wall,
-        step.vol_mid,
-        dim,
-        slab_thickness;
-        ndrange = n_cells,
-    )
-
-    for _ in 1:n_sweeps
-        bl_inward_max_sweep_kernel!(backend)(
-            delta_dst,
-            changed_buf,
+    if n_cells > 0
+        init_bl_delta_kernel!(backend)(
             delta_src,
             src_conn,
             field.phi_wall,
-            field.wall_gx, field.wall_gy, field.wall_gz,
-            step.gen_x_mid, step.gen_y_mid, step.gen_z_mid,
-            step.centroid_x_mid, step.centroid_y_mid, step.centroid_z_mid,
-            graph.cell_face_offsets, graph.cell_face_ids, graph.cell_face_sign,
-            graph.face_owner, graph.face_neighbor, graph.face_tag,
-            graph.face_nx, graph.face_ny, graph.face_nz,
-            step.face_dist;
+            step.vol_mid,
+            dim,
+            slab_thickness;
             ndrange = n_cells,
         )
+    end
+
+    for _ in 1:n_sweeps
+        if halo !== nothing
+            exchange_halo!(delta_src, halo)
+        end
+        if n_cells > 0
+            bl_inward_max_sweep_kernel!(backend)(
+                delta_dst,
+                changed_buf,
+                delta_src,
+                src_conn,
+                field.phi_wall,
+                field.wall_gx, field.wall_gy, field.wall_gz,
+                step.gen_x_mid, step.gen_y_mid, step.gen_z_mid,
+                step.centroid_x_mid, step.centroid_y_mid, step.centroid_z_mid,
+                graph.cell_face_offsets, graph.cell_face_ids, graph.cell_face_sign,
+                graph.face_owner, graph.face_neighbor, graph.face_tag,
+                graph.face_nx, graph.face_ny, graph.face_nz,
+                step.face_dist;
+                ndrange = n_cells,
+            )
+        end
         delta_src, delta_dst = delta_dst, delta_src
-        if Float64(maximum(changed_buf)) < 0.5
+        chg = n_cells > 0 ? Float64(maximum(view(changed_buf, 1:n_cells))) : 0.0
+        if active_comm !== nothing
+            chg = Float64(MPI.Allreduce(chg, MPI.MAX, active_comm))
+        end
+        if chg < 0.5
             break
         end
     end
 
     if delta_src !== field.delta_bl
         copyto!(field.delta_bl, delta_src)
+    end
+    if halo !== nothing
+        exchange_halo!(field.delta_bl, halo)
     end
     return field
 end
@@ -1836,12 +1914,13 @@ end
 end
 
 """
-    gradate_resolution_field!(h_out, h_in, graph, face_dist, gamma; scratch_a=nothing, scratch_b=nothing, max_sweeps=2048) -> h_out
+    gradate_resolution_field!(h_out, h_in, graph, face_dist, gamma; scratch_a=nothing, scratch_b=nothing, max_sweeps=2048, halo=nothing, comm=nothing) -> h_out
 
 Enforce the isotropic Lipschitz gradation bound
 `|h_out[i] - h_out[j]| <= gamma * face_dist[f]` across all interior and periodic
 CSR edges via parallel on-device Bellman-Ford sweeps without relaxing any input
-bound (`h_out[i] <= h_in[i]`).
+bound (`h_out[i] <= h_in[i]`). Supports cross-rank MPI halo synchronization when
+`halo` and/or `comm` are provided.
 """
 function gradate_resolution_field!(
     h_out::AbstractVector{Float64},
@@ -1852,39 +1931,60 @@ function gradate_resolution_field!(
     scratch_a::Union{Nothing, AbstractVector{Float64}} = nothing,
     scratch_b::Union{Nothing, AbstractVector{Float64}} = nothing,
     max_sweeps::Integer = 2048,
+    halo = nothing,
+    comm::Union{Nothing, MPI.Comm} = nothing,
 )
     n_cells = Int(graph.n_cells)
-    n_cells == 0 && return h_out
+    n_total = length(h_out)
+    active_comm = comm !== nothing ? comm : (halo !== nothing ? halo.comm : nothing)
+    if n_cells == 0 && active_comm === nothing
+        return h_out
+    end
     backend = KernelAbstractions.get_backend(h_out)
-    buf_alt = scratch_a === nothing ? allocate_device(backend, Float64, n_cells) : scratch_a
-    changed = scratch_b === nothing ? allocate_device(backend, Float64, n_cells) : scratch_b
+    buf_alt = scratch_a === nothing ? allocate_device(backend, Float64, max(n_total, 1)) : scratch_a
+    changed = scratch_b === nothing ? allocate_device(backend, Float64, max(n_total, 1)) : scratch_b
 
-    copyto!(h_out, h_in)
+    if n_total > 0
+        copyto!(h_out, h_in)
+    end
     src = h_out
     dst = buf_alt
-    limit = min(max(Int(max_sweeps), 16), max(n_cells, 16))
+    n_global = active_comm === nothing ? n_cells : Int(MPI.Allreduce(Int64(n_cells), MPI.SUM, active_comm))
+    limit = min(max(Int(max_sweeps), 16), max(n_global, 16))
     for _ in 1:limit
-        bellman_ford_gradation_sweep_kernel!(backend)(
-            dst,
-            changed,
-            src,
-            graph.cell_face_offsets,
-            graph.cell_face_ids,
-            graph.cell_face_sign,
-            graph.face_owner,
-            graph.face_neighbor,
-            graph.face_tag,
-            face_dist,
-            gamma;
-            ndrange = n_cells,
-        )
+        if halo !== nothing
+            exchange_halo!(src, halo)
+        end
+        if n_cells > 0
+            bellman_ford_gradation_sweep_kernel!(backend)(
+                dst,
+                changed,
+                src,
+                graph.cell_face_offsets,
+                graph.cell_face_ids,
+                graph.cell_face_sign,
+                graph.face_owner,
+                graph.face_neighbor,
+                graph.face_tag,
+                face_dist,
+                gamma;
+                ndrange = n_cells,
+            )
+        end
         src, dst = dst, src
-        if Float64(maximum(changed)) < 0.5
+        chg = n_cells > 0 ? Float64(maximum(view(changed, 1:n_cells))) : 0.0
+        if active_comm !== nothing
+            chg = Float64(MPI.Allreduce(chg, MPI.MAX, active_comm))
+        end
+        if chg < 0.5
             break
         end
     end
-    if src !== h_out
+    if src !== h_out && n_total > 0
         copyto!(h_out, src)
+    end
+    if halo !== nothing
+        exchange_halo!(h_out, halo)
     end
     return h_out
 end
@@ -1938,11 +2038,13 @@ end
 end
 
 """
-    predict_cell_count(volumes, dn_target, dt_target, dim, slab_thickness; scratch=nothing) -> Float64
+    predict_cell_count(volumes, dn_target, dt_target, dim, slab_thickness; n_owned=length(volumes), comm=nothing, scratch=nothing) -> Float64
 
-Compute the continuous predicted cell count `N_pred = sum_i V_i / V_i^*` on-device,
-using `V_i^* = dn_i * dt_i^2` in 3D (`dim == 3`) and
-`V_i^* = slab_thickness * dn_i * dt_i` on extruded 2D slabs (`dim == 2`).
+Compute the continuous predicted cell count `N_pred = sum_i V_i / V_i^*` on-device
+over owned cells `1:n_owned`, using `V_i^* = dn_i * dt_i^2` in 3D (`dim == 3`) and
+`V_i^* = slab_thickness * dn_i * dt_i` on extruded 2D slabs (`dim == 2`). When
+`comm` is provided, performs a Julia-side `MPI.Allreduce(..., MPI.SUM, comm)`
+to return the global predicted cell count across all ranks.
 """
 function predict_cell_count(
     volumes::AbstractVector{Float64},
@@ -1950,22 +2052,28 @@ function predict_cell_count(
     dt_target::AbstractVector{Float64},
     dim::Int32,
     slab_thickness::Float64;
+    n_owned::Integer = length(volumes),
+    comm::Union{Nothing, MPI.Comm} = nothing,
     scratch::Union{Nothing, AbstractVector{Float64}} = nothing,
 )
-    n_cells = length(volumes)
-    n_cells == 0 && return 0.0
-    backend = KernelAbstractions.get_backend(volumes)
-    buf = scratch === nothing ? allocate_device(backend, Float64, n_cells) : scratch
-    cell_predicted_count_kernel!(backend)(
-        buf,
-        volumes,
-        dn_target,
-        dt_target,
-        dim,
-        slab_thickness;
-        ndrange = n_cells,
-    )
-    return Float64(sum(buf))
+    n_cells = min(max(Int(n_owned), 0), length(volumes))
+    local_pred = if n_cells == 0
+        0.0
+    else
+        backend = KernelAbstractions.get_backend(volumes)
+        buf = scratch === nothing ? allocate_device(backend, Float64, n_cells) : scratch
+        cell_predicted_count_kernel!(backend)(
+            buf,
+            volumes,
+            dn_target,
+            dt_target,
+            dim,
+            slab_thickness;
+            ndrange = n_cells,
+        )
+        Float64(sum(view(buf, 1:n_cells)))
+    end
+    return comm === nothing ? local_pred : Float64(MPI.Allreduce(local_pred, MPI.SUM, comm))
 end
 
 function predict_cell_count(
@@ -1973,9 +2081,20 @@ function predict_cell_count(
     h_target::AbstractVector{Float64},
     dim::Int32,
     slab_thickness::Float64;
+    n_owned::Integer = length(volumes),
+    comm::Union{Nothing, MPI.Comm} = nothing,
     scratch::Union{Nothing, AbstractVector{Float64}} = nothing,
 )
-    return predict_cell_count(volumes, h_target, h_target, dim, slab_thickness; scratch = scratch)
+    return predict_cell_count(
+        volumes,
+        h_target,
+        h_target,
+        dim,
+        slab_thickness;
+        n_owned = n_owned,
+        comm = comm,
+        scratch = scratch,
+    )
 end
 
 @kernel function scale_metric_kernel!(dst, @Const(src), s::Float64)
@@ -2009,7 +2128,7 @@ end
 end
 
 """
-    compute_resolution_field!(field, state, step, eos, base_flow, domain, sdf, config; prim=nothing, grads=nothing, mu_t=nothing, wall_bc=NoSlipAdiabaticWallBC(), update_hysteresis=true) -> ResolutionField
+    compute_resolution_field!(field, state, step, eos, base_flow, domain, sdf, config; prim=nothing, grads=nothing, mu_t=nothing, wall_bc=NoSlipAdiabaticWallBC(), update_hysteresis=true, halo=nothing, comm=nothing, n_owned=nothing, global_max_cells=nothing) -> ResolutionField
 
 Evaluate the complete `L_ref`-free physics-driven resolution metric on-device:
 1. Existence sensor `S_i` and dynamic velocity scale `U_scale`
@@ -2023,6 +2142,11 @@ Evaluate the complete `L_ref`-free physics-driven resolution metric on-device:
    `N_pred <= max_cells` and the exact Lipschitz gradation bound, plus anisotropic
    wall-layer targets `(dn_target, dt_target)` respecting the curvature sagitta
    guard `dt <= sqrt(4 * R_w * dn)` and `AR <= ar_max`.
+
+When `comm` and/or `halo` are supplied, all reductions (`U_scale`, Bellman-Ford
+convergence, global `N_pred`, and global `s_budget` against `global_max_cells`,
+defaulting to `config.max_cells * MPI.Comm_size(comm)`) execute strictly on the
+Julia side via `MPI.jl` with zero MPI across FFI.
 """
 function compute_resolution_field!(
     field::ResolutionField,
@@ -2038,38 +2162,63 @@ function compute_resolution_field!(
     mu_t::Union{Nothing, AbstractVector{Float64}} = nothing,
     wall_bc::AbstractWallBC = NoSlipAdiabaticWallBC(),
     update_hysteresis::Bool = true,
+    halo = nothing,
+    comm::Union{Nothing, MPI.Comm} = nothing,
+    n_owned::Union{Nothing, Integer} = nothing,
+    global_max_cells::Union{Nothing, Real} = nothing,
 )
     graph = step.graph_mid
-    n_cells = Int(graph.n_cells)
-    ensure_resolution_field!(field, n_cells)
-    n_cells == 0 && return field
+    active_comm = comm !== nothing ? comm : (halo !== nothing ? halo.comm : nothing)
+    n_owned_eff = halo !== nothing ? Int(halo.n_owned) : (n_owned === nothing ? Int(graph.n_cells) : Int(n_owned))
+    n_alloc = halo !== nothing ? Int(halo.n_total) : Int(graph.n_cells)
+    ensure_resolution_field!(field, n_alloc)
+    if n_owned_eff == 0 && active_comm === nothing
+        return field
+    end
 
     backend = KernelAbstractions.get_backend(field.h_target)
-    p_ws = prim === nothing ? PrimitiveState(backend, n_cells) : prim
+    p_ws = prim === nothing ? PrimitiveState(backend, n_alloc) : prim
     if prim === nothing
-        conserved_to_primitive!(p_ws, state, eos)
+        if n_owned_eff > 0
+            conserved_to_primitive_kernel!(backend)(
+                p_ws.rho, p_ws.u, p_ws.v, p_ws.w, p_ws.p, p_ws.T, p_ws.c,
+                state.rho, state.rhou, state.rhov, state.rhow, state.rhoE,
+                eos;
+                ndrange = n_owned_eff,
+            )
+        end
+        if halo !== nothing
+            exchange_primitive_halo!(p_ws, halo)
+        end
     end
-    g_ws = grads === nothing ? PrimitiveGradients(backend, n_cells) : grads
+    g_ws = grads === nothing ? PrimitiveGradients(backend, n_alloc) : grads
     if grads === nothing
-        compute_wlsq_gradients!(
-            g_ws,
-            p_ws,
-            graph,
-            step.gen_x_mid,
-            step.gen_y_mid,
-            step.gen_z_mid,
-            step.centroid_x_mid,
-            step.centroid_y_mid,
-            step.centroid_z_mid,
-            step.face_dist,
-        )
+        if n_owned_eff > 0
+            compute_wlsq_gradients!(
+                g_ws,
+                p_ws,
+                graph,
+                step.gen_x_mid,
+                step.gen_y_mid,
+                step.gen_z_mid,
+                step.centroid_x_mid,
+                step.centroid_y_mid,
+                step.centroid_z_mid,
+                step.face_dist,
+            )
+        end
+        if halo !== nothing
+            exchange_gradient_halo!(g_ws, halo)
+        end
     end
 
     dim, slab_thickness, _ = detect_mesh_dimension(
         step.gen_x_mid,
         step.gen_y_mid,
         step.gen_z_mid,
-        domain,
+        domain;
+        n_owned = n_owned_eff,
+        comm = active_comm,
     )
 
     _, u_scale = compute_existence_sensor!(
@@ -2082,6 +2231,8 @@ function compute_resolution_field!(
         dim,
         slab_thickness;
         scratch = field.scratch_a,
+        n_owned = n_owned_eff,
+        comm = active_comm,
     )
 
     compute_bl_thickness!(
@@ -2096,6 +2247,8 @@ function compute_resolution_field!(
         dim,
         slab_thickness;
         wall_bc = wall_bc,
+        halo = halo,
+        comm = active_comm,
     )
 
     compute_local_length_scales!(
@@ -2112,30 +2265,32 @@ function compute_resolution_field!(
         mu_t = mu_t,
     )
 
-    combine_physics_upper_bounds_kernel!(backend)(
-        field.h_raw,
-        field.h_tan_raw,
-        field.dn_raw,
-        field.phi_wall,
-        field.wall_rw,
-        field.delta_bl,
-        field.l_nu,
-        field.psi_shock,
-        field.delta_shock,
-        field.r_shock,
-        field.l_entropy,
-        field.r_vortex,
-        field.eta_kolm,
-        field.h_wave,
-        step.vol_mid,
-        graph.cell_face_offsets,
-        graph.cell_face_ids,
-        graph.face_tag,
-        config,
-        dim,
-        slab_thickness;
-        ndrange = n_cells,
-    )
+    if n_owned_eff > 0
+        combine_physics_upper_bounds_kernel!(backend)(
+            field.h_raw,
+            field.h_tan_raw,
+            field.dn_raw,
+            field.phi_wall,
+            field.wall_rw,
+            field.delta_bl,
+            field.l_nu,
+            field.psi_shock,
+            field.delta_shock,
+            field.r_shock,
+            field.l_entropy,
+            field.r_vortex,
+            field.eta_kolm,
+            field.h_wave,
+            step.vol_mid,
+            graph.cell_face_offsets,
+            graph.cell_face_ids,
+            graph.face_tag,
+            config,
+            dim,
+            slab_thickness;
+            ndrange = n_owned_eff,
+        )
+    end
 
     gradate_resolution_field!(
         field.dn_target,
@@ -2145,6 +2300,8 @@ function compute_resolution_field!(
         config.gradation_rate;
         scratch_a = field.scratch_a,
         scratch_b = field.scratch_b,
+        halo = halo,
+        comm = active_comm,
     )
     gradate_resolution_field!(
         field.h_tan_grad,
@@ -2154,17 +2311,21 @@ function compute_resolution_field!(
         config.gradation_rate;
         scratch_a = field.scratch_a,
         scratch_b = field.scratch_b,
+        halo = halo,
+        comm = active_comm,
     )
 
     if field.has_prev && config.coarsen_relax < 1.0
-        apply_asymmetric_hysteresis_kernel!(backend)(
-            field.scratch_c,
-            field.dn_target,
-            field.h_prev,
-            config.coarsen_relax;
-            ndrange = n_cells,
-        )
-        copyto!(field.dn_raw, field.scratch_c)
+        if n_owned_eff > 0
+            apply_asymmetric_hysteresis_kernel!(backend)(
+                field.scratch_c,
+                field.dn_target,
+                field.h_prev,
+                config.coarsen_relax;
+                ndrange = n_owned_eff,
+            )
+            copyto!(view(field.dn_raw, 1:n_owned_eff), view(field.scratch_c, 1:n_owned_eff))
+        end
         gradate_resolution_field!(
             field.dn_target,
             field.dn_raw,
@@ -2173,15 +2334,19 @@ function compute_resolution_field!(
             config.gradation_rate;
             scratch_a = field.scratch_a,
             scratch_b = field.scratch_b,
+            halo = halo,
+            comm = active_comm,
         )
-        apply_asymmetric_hysteresis_kernel!(backend)(
-            field.scratch_c,
-            field.h_tan_grad,
-            field.h_tan_prev,
-            config.coarsen_relax;
-            ndrange = n_cells,
-        )
-        copyto!(field.h_tan_raw, field.scratch_c)
+        if n_owned_eff > 0
+            apply_asymmetric_hysteresis_kernel!(backend)(
+                field.scratch_c,
+                field.h_tan_grad,
+                field.h_tan_prev,
+                config.coarsen_relax;
+                ndrange = n_owned_eff,
+            )
+            copyto!(view(field.h_tan_raw, 1:n_owned_eff), view(field.scratch_c, 1:n_owned_eff))
+        end
         gradate_resolution_field!(
             field.h_tan_grad,
             field.h_tan_raw,
@@ -2190,26 +2355,39 @@ function compute_resolution_field!(
             config.gradation_rate;
             scratch_a = field.scratch_a,
             scratch_b = field.scratch_b,
+            halo = halo,
+            comm = active_comm,
         )
     end
 
-    compute_anisotropic_targets_kernel!(backend)(
-        field.h_target,
-        field.dt_target,
-        field.dn_target,
-        field.h_tan_grad,
-        field.wall_rw,
-        config.ar_max;
-        ndrange = n_cells,
-    )
+    if n_owned_eff > 0
+        compute_anisotropic_targets_kernel!(backend)(
+            field.h_target,
+            field.dt_target,
+            field.dn_target,
+            field.h_tan_grad,
+            field.wall_rw,
+            config.ar_max;
+            ndrange = n_owned_eff,
+        )
+    end
 
-    budget_cap = Float64(config.max_cells)
+    budget_cap = if global_max_cells !== nothing
+        Float64(global_max_cells)
+    elseif active_comm !== nothing
+        Float64(config.max_cells) * Float64(MPI.Comm_size(active_comm))
+    else
+        Float64(config.max_cells)
+    end
+
     n_pred = predict_cell_count(
         step.vol_mid,
         field.dn_target,
         field.dt_target,
         dim,
         slab_thickness;
+        n_owned = n_owned_eff,
+        comm = active_comm,
         scratch = field.scratch_a,
     )
 
@@ -2219,7 +2397,9 @@ function compute_resolution_field!(
         target_cap = budget_cap * (1.0 - 1.0e-12)
         s_budget = (n_pred / target_cap)^inv_dim
         for _ in 1:16
-            scale_metric_kernel!(backend)(field.scratch_c, field.dn_raw, s_budget; ndrange = n_cells)
+            if n_owned_eff > 0
+                scale_metric_kernel!(backend)(field.scratch_c, field.dn_raw, s_budget; ndrange = n_owned_eff)
+            end
             gradate_resolution_field!(
                 field.dn_target,
                 field.scratch_c,
@@ -2228,8 +2408,12 @@ function compute_resolution_field!(
                 config.gradation_rate;
                 scratch_a = field.scratch_a,
                 scratch_b = field.scratch_b,
+                halo = halo,
+                comm = active_comm,
             )
-            scale_metric_kernel!(backend)(field.scratch_c, field.h_tan_raw, s_budget; ndrange = n_cells)
+            if n_owned_eff > 0
+                scale_metric_kernel!(backend)(field.scratch_c, field.h_tan_raw, s_budget; ndrange = n_owned_eff)
+            end
             gradate_resolution_field!(
                 field.h_tan_grad,
                 field.scratch_c,
@@ -2238,22 +2422,28 @@ function compute_resolution_field!(
                 config.gradation_rate;
                 scratch_a = field.scratch_a,
                 scratch_b = field.scratch_b,
+                halo = halo,
+                comm = active_comm,
             )
-            compute_anisotropic_targets_kernel!(backend)(
-                field.h_target,
-                field.dt_target,
-                field.dn_target,
-                field.h_tan_grad,
-                field.wall_rw,
-                config.ar_max;
-                ndrange = n_cells,
-            )
+            if n_owned_eff > 0
+                compute_anisotropic_targets_kernel!(backend)(
+                    field.h_target,
+                    field.dt_target,
+                    field.dn_target,
+                    field.h_tan_grad,
+                    field.wall_rw,
+                    config.ar_max;
+                    ndrange = n_owned_eff,
+                )
+            end
             n_cur = predict_cell_count(
                 step.vol_mid,
                 field.dn_target,
                 field.dt_target,
                 dim,
                 slab_thickness;
+                n_owned = n_owned_eff,
+                comm = active_comm,
                 scratch = field.scratch_a,
             )
             if n_cur <= budget_cap
@@ -2264,10 +2454,16 @@ function compute_resolution_field!(
         end
     end
 
+    if halo !== nothing
+        exchange_packed_halos!((field.h_target, field.dn_target, field.dt_target, field.sensor_S), halo)
+    end
+
     field.budget_scale = s_budget
     if update_hysteresis
-        copyto!(field.h_prev, field.h_target)
-        copyto!(field.h_tan_prev, field.h_tan_grad)
+        if n_alloc > 0
+            copyto!(field.h_prev, field.h_target)
+            copyto!(field.h_tan_prev, field.h_tan_grad)
+        end
         field.has_prev = true
     end
     return field

@@ -90,6 +90,7 @@ function apply_cli_overrides(case::SimulationCase, cli)
         mesh = case.mesh,
         bodies = case.bodies,
         active_set = case.active_set,
+        resolution = case.resolution,
         solver = case.solver,
         turbulence = case.turbulence,
         wmles_T_filter = case.wmles_T_filter,
