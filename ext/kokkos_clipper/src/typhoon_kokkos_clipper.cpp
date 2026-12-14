@@ -733,6 +733,9 @@ struct LocalPolyhedron {
                 rmax_sq = 0.0;
             } else {
                 rmax_sq = new_rmax_sq;
+                const double cur_r = Kokkos::sqrt(new_rmax_sq);
+                const double floor_s = 1.0e-12 * cell_scale;
+                cell_scale = cur_r > floor_s ? cur_r : floor_s;
             }
             return 0;
         } else {
@@ -973,6 +976,9 @@ struct LocalPolyhedron {
                 rmax_sq = 0.0;
             } else {
                 rmax_sq = new_rmax_sq;
+                const double cur_r = Kokkos::sqrt(new_rmax_sq);
+                const double floor_s = 1.0e-12 * cell_scale;
+                cell_scale = cur_r > floor_s ? cur_r : floor_s;
             }
             return 0;
         }

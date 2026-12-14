@@ -957,7 +957,7 @@ function build_voronoi_compact(
     end
 
     idx_mode = resolve_voronoi_spatial_index(spatial_index)
-    clip_mode = resolve_voronoi_clipper_backend(clipper_backend, idx_mode, max_planes, max_vertices, backend)
+    clip_mode = resolve_voronoi_clipper_backend(clipper_backend, idx_mode, max_planes, max_vertices, backend, sdf)
 
     prep = prepare_voronoi_sites_and_index(
         backend, gen_x, gen_y, gen_z, domain;

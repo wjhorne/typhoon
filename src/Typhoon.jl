@@ -82,6 +82,10 @@ export morphological_close_mask!, close_internal_pinholes!
 export label_connected_components!, mark_wall_collar_cells!, mark_bridge_cells!
 export cull_dangling_cells!, cull_detached_debris!
 export harvest_recycle_donors!, recycle_and_insert_tier2!, split_interior_cells!
+export WallLayerConfig, WallLayerState, guarded_tangential_spacing, wall_layer_config_from_resolution
+export seed_sdf_isosurface_poisson, bootstrap_anisotropic_wall_layers
+export tangential_lloyd_relax_step!, compute_wall_layer_generator_velocity!
+export refine_wall_layers_normal!, coarsen_wall_layers_normal!, split_wall_columns_tangential!, adapt_wall_layers!
 export bind_mpi_gpu_device!, detect_cuda_aware_mpi, HaloCommBuffers, DistributedHaloMap, DistributedVoronoiMesh
 export exchange_packed_halos!, exchange_halo!, exchange_state_halo!, exchange_primitive_halo!, exchange_gradient_halo!, exchange_limiter_halo!
 export partition_generators_morton, build_distributed_voronoi
@@ -115,6 +119,7 @@ include("physics/imex.jl")
 include("physics/rigid_body.jl")
 include("geometry/resolution.jl")
 include("geometry/active_set.jl")
+include("geometry/wall_layers.jl")
 include("distributed/mpi_domain.jl")
 include("io/vtkhdf.jl")
 include("io/case_deck.jl")

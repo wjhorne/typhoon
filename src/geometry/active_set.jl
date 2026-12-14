@@ -1519,11 +1519,49 @@ function _seed_sdf_component_shells!(
     ys::Vector{Float64},
     zs::Vector{Float64},
     hs::Vector{Float64},
-    ::AbstractFluidSDF,
+    ::EmptySDF,
     domain::AbstractDomain,
     config::ActiveSetConfig,
     axial_bounds::Union{Nothing, Tuple{Float64, Float64}},
 )
+    return nothing
+end
+
+function _seed_sdf_component_shells!(
+    xs::Vector{Float64},
+    ys::Vector{Float64},
+    zs::Vector{Float64},
+    hs::Vector{Float64},
+    sdf::AbstractFluidSDF,
+    domain::AbstractDomain,
+    config::ActiveSetConfig,
+    axial_bounds::Union{Nothing, Tuple{Float64, Float64}},
+)
+    wcfg = WallLayerConfig(
+        dn_first = config.h0,
+        dt_target = config.h0,
+        growth_rate = config.growth_rate,
+        ar_max = 1.0,
+        max_layers = Int(config.collar_layers),
+        outer_isotropic_layers = max(0, Int(config.collar_layers) - 1),
+        surface_relax_sweeps = 2,
+        lloyd_sweeps = 0,
+        seed_domain_walls = false,
+    )
+    surf = seed_sdf_isosurface_poisson(CPU(), sdf, domain, wcfg; axial_bounds = axial_bounds)
+    h = config.h0
+    r_off = 0.5 * h
+    for _ in 1:Int(config.collar_layers)
+        for k in eachindex(surf.x)
+            push!(xs, surf.x[k] + r_off * surf.nx[k])
+            push!(ys, surf.y[k] + r_off * surf.ny[k])
+            push!(zs, surf.z[k] + r_off * surf.nz[k])
+            push!(hs, h)
+        end
+        h_next = min(h * (1.0 + config.growth_rate), config.h_max)
+        r_off += 0.5 * (h + h_next)
+        h = h_next
+    end
     return nothing
 end
 
@@ -1766,6 +1804,8 @@ function build_active_static_step(
     target_per_cell::Float64 = 4.0,
     max_planes::Integer = DEFAULT_MAX_PLANES,
     max_vertices::Integer = DEFAULT_MAX_VERTICES,
+    spatial_index::Symbol = :auto,
+    clipper_backend::Symbol = :auto,
 )
     h_max_cur = length(active.cell_h) > 0 ? Float64(maximum(active.cell_h)) : 1.0
     h_min_cur = length(active.cell_h) > 0 ? Float64(minimum(active.cell_h)) : 1.0
@@ -1782,6 +1822,8 @@ function build_active_static_step(
         init_radius = r_init,
         max_planes = max_planes,
         max_vertices = max_vertices,
+        spatial_index = spatial_index,
+        clipper_backend = clipper_backend,
     )
 end
 
@@ -1809,6 +1851,8 @@ function build_active_moving_step(
     pcg_max_iters::Integer = 0,
     max_planes::Integer = DEFAULT_MAX_PLANES,
     max_vertices::Integer = DEFAULT_MAX_VERTICES,
+    spatial_index::Symbol = :auto,
+    clipper_backend::Symbol = :auto,
     preconditioner::Symbol = :auto,
     amg_config::AMGConfig = AMGConfig(),
 )
@@ -1836,6 +1880,8 @@ function build_active_moving_step(
         pcg_max_iters = pcg_max_iters,
         max_planes = max_planes,
         max_vertices = max_vertices,
+        spatial_index = spatial_index,
+        clipper_backend = clipper_backend,
         preconditioner = preconditioner,
         amg_config = amg_config,
     )

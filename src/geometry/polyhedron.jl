@@ -487,16 +487,24 @@ plane capacity was exceeded, or `Int32(2)` if vertex capacity was exceeded.
         end
 
         write_idx = Int32(0)
+        new_rmax_sq = 0.0
         for v in Int32(1):nv
             if !bit_is_set(clipped_0, clipped_1, clipped_2, clipped_3, v)
                 write_idx += Int32(1)
+                xk = vert_x[cell_idx, v]
+                yk = vert_y[cell_idx, v]
+                zk = vert_z[cell_idx, v]
                 if write_idx != v
-                    vert_x[cell_idx, write_idx] = vert_x[cell_idx, v]
-                    vert_y[cell_idx, write_idx] = vert_y[cell_idx, v]
-                    vert_z[cell_idx, write_idx] = vert_z[cell_idx, v]
+                    vert_x[cell_idx, write_idx] = xk
+                    vert_y[cell_idx, write_idx] = yk
+                    vert_z[cell_idx, write_idx] = zk
                     vert_p1[cell_idx, write_idx] = vert_p1[cell_idx, v]
                     vert_p2[cell_idx, write_idx] = vert_p2[cell_idx, v]
                     vert_p3[cell_idx, write_idx] = vert_p3[cell_idx, v]
+                end
+                r2 = xk * xk + yk * yk + zk * zk
+                if r2 > new_rmax_sq
+                    new_rmax_sq = r2
                 end
             end
         end
@@ -504,18 +512,29 @@ plane capacity was exceeded, or `Int32(2)` if vertex capacity was exceeded.
         for idx in Int32(1):append_count
             src = nv + idx
             write_idx += Int32(1)
-            vert_x[cell_idx, write_idx] = vert_x[cell_idx, src]
-            vert_y[cell_idx, write_idx] = vert_y[cell_idx, src]
-            vert_z[cell_idx, write_idx] = vert_z[cell_idx, src]
+            xa = vert_x[cell_idx, src]
+            ya = vert_y[cell_idx, src]
+            za = vert_z[cell_idx, src]
+            vert_x[cell_idx, write_idx] = xa
+            vert_y[cell_idx, write_idx] = ya
+            vert_z[cell_idx, write_idx] = za
             vert_p1[cell_idx, write_idx] = vert_p1[cell_idx, src]
             vert_p2[cell_idx, write_idx] = vert_p2[cell_idx, src]
             vert_p3[cell_idx, write_idx] = vert_p3[cell_idx, src]
+            r2 = xa * xa + ya * ya + za * za
+            if r2 > new_rmax_sq
+                new_rmax_sq = r2
+            end
         end
 
         n_vertices[cell_idx] = write_idx
         if write_idx < Int32(4)
             is_empty[cell_idx] = true
             n_vertices[cell_idx] = Int32(0)
+        else
+            cur_r = sqrt(new_rmax_sq)
+            floor_s = 1.0e-12 * cell_scale[cell_idx]
+            cell_scale[cell_idx] = cur_r > floor_s ? cur_r : floor_s
         end
     end
     return Int32(0)

@@ -315,8 +315,33 @@ end
     end
 end
 
+@kernel function compute_start_wall_clearance_kernel!(
+    phi_out,
+    @Const(gen_x),
+    @Const(gen_y),
+    @Const(gen_z),
+    domain::AbstractDomain,
+    sdf::AbstractFluidSDF,
+)
+    i = Int32(@index(Global))
+    @inbounds begin
+        x = gen_x[i]; y = gen_y[i]; z = gen_z[i]
+        phi, _, _, _ = eval_sdf(sdf, x, y, z)
+        if !is_unbounded_x(domain) && !domain.periodic_x
+            phi = min(phi, min(x - domain.xmin, domain.xmax - x))
+        end
+        if !is_unbounded_y(domain) && !domain.periodic_y
+            phi = min(phi, min(y - domain.ymin, domain.ymax - y))
+        end
+        if !is_unbounded_z(domain) && !domain.periodic_z
+            phi = min(phi, min(z - domain.zmin, domain.zmax - z))
+        end
+        phi_out[i] = (isfinite(phi) && phi > 0.0) ? phi : Inf
+    end
+end
+
 """
-    advance_generators!(gen_x_end, gen_y_end, gen_z_end, gen_x_mid, gen_y_mid, gen_z_mid, disp_x, disp_y, disp_z, gen_x_start, gen_y_start, gen_z_start, vel_x, vel_y, vel_z, dt, domain; sdf_mid=EmptySDF(), sdf_end=EmptySDF(), wall_margin=0.0)
+    advance_generators!(gen_x_end, gen_y_end, gen_z_end, gen_x_mid, gen_y_mid, gen_z_mid, disp_x, disp_y, disp_z, gen_x_start, gen_y_start, gen_z_start, vel_x, vel_y, vel_z, dt, domain; sdf_start=EmptySDF(), sdf_mid=EmptySDF(), sdf_end=EmptySDF(), wall_margin=0.0)
 
 Advance Voronoi generator positions over `dt` on-device using velocities
 `(vel_x, vel_y, vel_z)`, wrapping periodic axes and projecting any encroached
@@ -342,6 +367,7 @@ function advance_generators!(
     vel_z::AbstractVector{Float64},
     dt::Float64,
     domain::AbstractDomain;
+    sdf_start::AbstractFluidSDF = EmptySDF(),
     sdf_mid::AbstractFluidSDF = EmptySDF(),
     sdf_end::AbstractFluidSDF = EmptySDF(),
     wall_margin::Float64 = 0.0,
@@ -350,8 +376,19 @@ function advance_generators!(
     n_cells = length(gen_x_start)
     n_cells == 0 && return nothing
     backend = KernelAbstractions.get_backend(gen_x_start)
-    h_est = estimate_cloud_spacing(gen_x_start, gen_y_start, gen_z_start, domain)
-    margin = wall_margin > 0.0 ? wall_margin : 1.0e-3 * h_est
+    margin = if wall_margin > 0.0
+        wall_margin
+    else
+        h_est = estimate_cloud_spacing(gen_x_start, gen_y_start, gen_z_start, domain)
+        m_default = 1.0e-3 * h_est
+        phi_buf = allocate_device(backend, Float64, n_cells)
+        compute_start_wall_clearance_kernel!(backend)(
+            phi_buf, gen_x_start, gen_y_start, gen_z_start, domain, sdf_start;
+            ndrange = n_cells,
+        )
+        min_phi = Float64(minimum(phi_buf))
+        (isfinite(min_phi) && min_phi > 0.0) ? min(m_default, 0.25 * min_phi) : m_default
+    end
 
     advance_generators_velocity_kernel!(backend)(
         gen_x_end,
@@ -2002,6 +2039,7 @@ function build_moving_voronoi_step(
         vel_z,
         dt,
         domain;
+        sdf_start = sdf_start,
         sdf_mid = sdf_mid,
         sdf_end = sdf_end,
         wall_margin = wall_margin,

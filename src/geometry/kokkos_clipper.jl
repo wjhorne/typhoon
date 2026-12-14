@@ -265,13 +265,25 @@ function kokkos_clipper_available(backend = default_backend())
     return true
 end
 
+@inline kokkos_supports_sdf(::EmptySDF) = true
+@inline kokkos_supports_sdf(::PlaneSDF) = true
+@inline kokkos_supports_sdf(::SphereObstacleSDF) = true
+@inline kokkos_supports_sdf(::CylinderDuctSDF) = true
+@inline kokkos_supports_sdf(::CylinderObstacleSDF) = true
+@inline kokkos_supports_sdf(::CapsuleObstacleSDF) = true
+@inline kokkos_supports_sdf(::StadiumObstacleSDF) = true
+@inline kokkos_supports_sdf(::RoundedPlateObstacleSDF) = true
+@inline kokkos_supports_sdf(rb::RigidBodySDF) = kokkos_supports_sdf(rb.inner)
+@inline kokkos_supports_sdf(c::CompositeSDF) = all(kokkos_supports_sdf, c.components)
+@inline kokkos_supports_sdf(::AbstractFluidSDF) = false
+
 """
-    resolve_voronoi_clipper_backend(clipper_backend, idx_mode, max_planes, max_vertices, backend) -> Symbol
+    resolve_voronoi_clipper_backend(clipper_backend, idx_mode, max_planes, max_vertices, backend, sdf=EmptySDF()) -> Symbol
 
 Resolve the Voronoi clipping backend (`:kokkos` or `:julia`) from the requested
 `clipper_backend` (`:auto`, `:kokkos`, `:julia`), optional environment override
 `TYPHOON_CLIPPER_BACKEND`, spatial index mode (`:lbvh` vs `:grid`), capacity
-limits, and compiled Kokkos shim availability.
+limits, SDF support, and compiled Kokkos shim availability.
 """
 function resolve_voronoi_clipper_backend(
     clipper_backend::Symbol,
@@ -279,6 +291,7 @@ function resolve_voronoi_clipper_backend(
     max_planes::Integer,
     max_vertices::Integer,
     backend,
+    sdf::AbstractFluidSDF = EmptySDF(),
 )
     req = clipper_backend
     if req === :auto
@@ -296,6 +309,7 @@ function resolve_voronoi_clipper_backend(
         if idx_mode === :lbvh &&
            Int(max_planes) <= Int(KOKKOS_MAX_PLANES_CAP) &&
            Int(max_vertices) <= Int(KOKKOS_MAX_VERTICES_CAP) &&
+           kokkos_supports_sdf(sdf) &&
            kokkos_clipper_available(backend)
             return :kokkos
         end
@@ -304,6 +318,7 @@ function resolve_voronoi_clipper_backend(
         idx_mode === :lbvh || error("clipper_backend=:kokkos requires spatial_index=:lbvh (or :auto).")
         Int(max_planes) <= Int(KOKKOS_MAX_PLANES_CAP) || error("clipper_backend=:kokkos requires max_planes <= $KOKKOS_MAX_PLANES_CAP.")
         Int(max_vertices) <= Int(KOKKOS_MAX_VERTICES_CAP) || error("clipper_backend=:kokkos requires max_vertices <= $KOKKOS_MAX_VERTICES_CAP.")
+        kokkos_supports_sdf(sdf) || error("clipper_backend=:kokkos does not support custom SDF type $(typeof(sdf)); use :julia or :auto.")
         kokkos_clipper_available(backend) || error("clipper_backend=:kokkos requested, but libtyphoon_kokkos.so is unavailable for backend $(typeof(backend)).")
         return :kokkos
     else
