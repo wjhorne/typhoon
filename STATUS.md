@@ -1,9 +1,10 @@
 # typhoon Status
 
 ## Active Milestone
-- **M13 (Next) — Distributed Active-Set, Dynamic SFC Load Balancing & Scalable I/O:** Final milestone of the M9–M13 scaling roadmap targeting `~0.45–0.55 s/step` and `≤ 18 GB VRAM/GPU` for 50M moving active-set Voronoi generators on 16× H100 GPUs.
+- **Adaptive Physics-Driven Voronoi Meshing (`docs/specs/11-adaptive-physics-meshing.md`, Phases 0–5):** Replacing geometry-only wall-distance spacing with a coherent, `L_ref`-free, physics-driven adaptive Voronoi mesh engine and anisotropic wall layers (Phase 0 complete; Phase 1 next), ahead of **M13** (Distributed Active-Set, Dynamic SFC Load Balancing & Scalable I/O targeting `~0.45–0.55 s/step` and `≤ 18 GB VRAM/GPU` for 50M cells on 16× H100 GPUs).
 
-## Upcoming Scaling Roadmap (M13)
+## Upcoming Roadmap
+- [ ] **Adaptive Physics Meshing (Phases 1–5)** — `ResolutionConfig`, `L_ref`-free sensors & gradated metric field (Phase 1); coherent multi-component topology & conservative generator recycling (Phase 2); conservative interior splitting/coarsening & metric-weighted motion (Phase 3); anisotropic wall layers & geometry-agnostic bootstrap (Phase 4); `[resolution]` TOML integration, full regression & distributed readiness (Phase 5)
 - [ ] **M13** — Distributed zero-outer-box active-set, dynamic Morton SFC load balancing (`MPI.Alltoallv`), collective/lightweight HDF5 & parallel restart checkpointing, 50M-cell scaling benchmark harness
 
 ## Locked Architectural Decisions
@@ -128,5 +129,9 @@
   - M9/M12 VRAM gates measure the solver footprint above a `GC.gc(true); CUDA.reclaim()` baseline, so test order and other users on a shared GPU no longer affect them.
   - Visual showcase (`scripts/render_wind_turbine_showcase.jl`, `docs/media/wind_turbine_3d.gif` / `.mp4`): full-3D three-blade rotor (`R = 1`, TSR `4`, `Ma_tip = 0.3`, `Re_D = 2500`) advancing at uniform speed through still gas on `unbounded_domain()`, rendered in the rotor frame. Cells in the rotor disk spin rigidly with a sharp sliding interface and flow-through axial motion; the active set grows from a `~94k`-cell disk to `212,940` cells as the tip-vortex wake is laid down over `2.27` revolutions (`t = 15`, `~3,340` steps, `max_GCL = 2.4e-17`, `<= 40` faces per cell, `~28 min` on one H100 including per-frame VTKHDF export). `TURBINE_VTKHDF_EVERY` writes per-frame polyhedral VTKHDF (flow, vorticity, Q-criterion, rotor-frame velocity, cell size, rotating-zone flag) plus the rotor surface and ParaView `.vtkhdf.series` indices.
 
+- **Adaptive Physics Meshing — Phase 0 (Local Kokkos Rebuild & Baseline Sync, `docs/specs/11-adaptive-physics-meshing.md`):**
+  - Rebuilt `ext/kokkos_clipper/build/libtyphoon_kokkos.so` via `./scripts/typhoon build-kokkos` (Kokkos CUDA + OpenMP + Serial) so local binaries include `a9b1a94` (`SDF_KIND_ROUNDED_PLATE`, `face_wall_source`, unified LBVH clipping).
+  - Targeted CPU + GPU sanity suites all pass with `libtyphoon_kokkos.so` active and `CUDA.allowscalar(false)`: `test/unit/test_m10_lbvh.jl` (`522/522`), `test/unit/test_m11_kokkos_clipper.jl` (`619/619`), `test/credibility/test_rotating_wall_kinematics.jl` (`8/8`), and `test/credibility/test_gresho_low_mach_imex.jl` (`27/27` on both GPU and CPU).
+
 ## Exact Next Task
-- Begin **M13** (Distributed Active-Set, Dynamic SFC Load Balancing & Scalable I/O): implement `src/distributed/mpi_active_set.jl`, dynamic Morton SFC `MPI.Alltoallv` rebalancing, collective parallel VTKHDF & `Float32`/checkpoint I/O (`src/io/checkpoint.jl`), and the 50M-cell scaling benchmark harness.
+- Begin **Phase 1 of Adaptive Physics Meshing** (`docs/specs/11-adaptive-physics-meshing.md`): implement `ResolutionConfig`, `ResolutionField`, on-device `L_ref`-free existence sensor and local length-scale kernels, continuous `max_cells` budget scaling, CSR Bellman–Ford Lipschitz gradation, and temporal hysteresis in `src/geometry/resolution.jl` (wired into `src/Typhoon.jl`) with CPU + GPU unit gate `test/unit/test_m13_resolution_metric.jl`.
