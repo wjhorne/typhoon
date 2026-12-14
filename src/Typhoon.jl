@@ -68,6 +68,11 @@ export smoothstep01, IMEXConfig, IMEXStepResult, IMEXWorkspace
 export compute_imex_sensors!, compute_imex_dt, apply_helmholtz_operator!, advance_imex_step!, advance_imex_rk2!
 export RigidBody6DOF, rigid_body_omega_world, rigid_body_angular_momentum_world, rigid_body_kinetic_energy
 export rigid_body_sdf, RigidBodyWallBC, advance_rigid_body_6dof, integrate_wall_forces_and_torques
+export ResolutionConfig, BaseFlowState, ResolutionField
+export eval_sdf_with_curvature, eval_wall_distance_and_curvature, detect_mesh_dimension
+export ensure_resolution_field!, reset_resolution_hysteresis!, free_resolution_field!
+export compute_existence_sensor!, compute_bl_thickness!, compute_local_length_scales!
+export gradate_resolution_field!, predict_cell_count, compute_resolution_field!
 export ActiveSetConfig, ActiveSetReference, ActiveSetState, ActiveSetAdaptStats
 export active_collar_radius, morton_poisson_disk_filter, update_virtual_ambient_sites!
 export bootstrap_active_collar, bootstrap_active_region
@@ -104,6 +109,7 @@ include("physics/fluxes.jl")
 include("physics/explicit_fv.jl")
 include("physics/imex.jl")
 include("physics/rigid_body.jl")
+include("geometry/resolution.jl")
 include("geometry/active_set.jl")
 include("distributed/mpi_domain.jl")
 include("io/vtkhdf.jl")
