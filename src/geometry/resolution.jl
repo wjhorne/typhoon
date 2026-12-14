@@ -1609,7 +1609,7 @@ end
             r_shock[c] = Inf
         end
 
-        is_rot_feature = (om_sq >= 0.25 * s_sq) && (omega_mag * h_c > 1.0e-3 * base_flow_tol * u_scale)
+        is_rot_feature = (om_sq >= 0.25 * s_sq) && (omega_mag * h_c > base_flow_tol * u_scale)
         if is_rot_feature
             rc_hess = hess_u_norm > 1.0e-14 * grad_u_norm * inv_h ? (2.0 * grad_u_norm / hess_u_norm) : Inf
             lap_omega = lap_omega_num / vol

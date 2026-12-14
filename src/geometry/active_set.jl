@@ -2230,6 +2230,86 @@ end
     @inbounds old_to_new[i] = keep_mask[i] == Int32(1) ? keep_end[i] : Int32(0)
 end
 
+@kernel function detect_coarsen_and_sliver_candidates_kernel!(
+    sliver_cand,
+    rank_key,
+    @Const(vol),
+    @Const(cell_h),
+    @Const(h_target),
+    @Const(is_collar),
+    @Const(is_bridge),
+    @Const(adapt_cooldown),
+    @Const(cell_face_offsets),
+    @Const(cell_face_ids),
+    @Const(cell_face_sign),
+    @Const(face_owner),
+    @Const(face_neighbor),
+    @Const(face_tag),
+    @Const(face_dist),
+    dim::Int32,
+    slab_thickness::Float64,
+    sliver_min_factor::Float64,
+    coarsen_ratio::Float64,
+    protect_collar::Bool,
+    protect_bridges::Bool,
+)
+    c = Int32(@index(Global))
+    @inbounds begin
+        s = cell_face_offsets[c]
+        e = cell_face_offsets[c + Int32(1)] - Int32(1)
+        hc = cell_h[c]
+        has_int_nbr = false
+        has_open = false
+        min_d = Inf
+        for idx in s:e
+            f = cell_face_ids[idx]
+            tag = face_tag[f]
+            if tag == FACE_OPEN
+                has_open = true
+            elseif tag == FACE_INTERIOR || tag == FACE_PERIODIC
+                nbr = cell_face_sign[idx] > Int8(0) ? face_neighbor[f] : face_owner[f]
+                if nbr > Int32(0) && nbr != c
+                    has_int_nbr = true
+                    df = face_dist[f]
+                    if df < min_d
+                        min_d = df
+                    end
+                end
+            end
+        end
+        if !has_int_nbr
+            sliver_cand[c] = Int32(0)
+            rank_key[c] = Inf
+            return
+        end
+
+        vc = vol[c]
+        h_act = cell_characteristic_length(vc, dim, slab_thickness)
+        d_sliv = sliver_min_factor * hc
+        is_sliver = (vc <= 0.0) || (min_d < d_sliv) || (h_act < d_sliv)
+        if is_sliver
+            sliver_cand[c] = Int32(1)
+            rank_key[c] = -1.0e6 + max(vc, 0.0)
+            return
+        end
+
+        ht = h_target[c]
+        can_coarsen = !has_open &&
+                      (adapt_cooldown[c] <= Int32(0)) &&
+                      (!protect_collar || is_collar[c] == Int32(0)) &&
+                      (!protect_bridges || is_bridge[c] == Int32(0)) &&
+                      isfinite(ht) && (ht > 0.0) &&
+                      (h_act < coarsen_ratio * ht)
+        if can_coarsen
+            sliver_cand[c] = Int32(1)
+            rank_key[c] = h_act / max(ht, 1.0e-30)
+        else
+            sliver_cand[c] = Int32(0)
+            rank_key[c] = Inf
+        end
+    end
+end
+
 @kernel function compute_deleted_gain_sum_kernel!(
     del_gain_sum,
     @Const(del_mask),
@@ -2260,7 +2340,21 @@ end
                 if nbr > Int32(0) && nbr != d
                     kn = old_to_new[nbr]
                     if kn > Int32(0)
-                        acc += max(vol_post[kn] - vol_pre[nbr], 0.0)
+                        dup = false
+                        for prev in s:(idx - Int32(1))
+                            fp = cell_face_ids[prev]
+                            tp = face_tag[fp]
+                            if tp == FACE_INTERIOR || tp == FACE_PERIODIC
+                                pn = cell_face_sign[prev] > Int8(0) ? face_neighbor[fp] : face_owner[fp]
+                                if pn == nbr
+                                    dup = true
+                                    break
+                                end
+                            end
+                        end
+                        if !dup
+                            acc += max(vol_post[kn] - vol_pre[nbr], 0.0)
+                        end
                     end
                 end
             end
@@ -2275,11 +2369,13 @@ end
     rhov_out,
     rhow_out,
     rhoE_out,
+    cooldown_out,
     @Const(rho_in),
     @Const(rhou_in),
     @Const(rhov_in),
     @Const(rhow_in),
     @Const(rhoE_in),
+    @Const(cooldown_in),
     @Const(keep_mask),
     @Const(old_to_new),
     @Const(del_mask),
@@ -2292,6 +2388,7 @@ end
     @Const(face_owner),
     @Const(face_neighbor),
     @Const(face_tag),
+    cooldown_steps::Int32,
 )
     k = Int32(@index(Global))
     @inbounds begin
@@ -2334,24 +2431,31 @@ end
             rhov_out[kn] = (m_v + w_vol * rhov_in[donor]) * inv_veff
             rhow_out[kn] = (m_w + w_vol * rhow_in[donor]) * inv_veff
             rhoE_out[kn] = (m_e + w_vol * rhoE_in[donor]) * inv_veff
+            cd_k = cooldown_in[k]
+            cooldown_out[kn] = cd_k > cooldown_steps ? cd_k : cooldown_steps
         else
             rho_out[kn] = rho_in[k]
             rhou_out[kn] = rhou_in[k]
             rhov_out[kn] = rhov_in[k]
             rhow_out[kn] = rhow_in[k]
             rhoE_out[kn] = rhoE_in[k]
+            cooldown_out[kn] = cooldown_in[k]
         end
     end
 end
 
 """
-    cull_sliver_cells!(active, state, domain, sdf, config; max_passes=4, max_planes=DEFAULT_MAX_PLANES, max_vertices=DEFAULT_MAX_VERTICES) -> (EulerState, Int)
+    cull_sliver_cells!(active, state, domain, sdf, config; h_target=nothing, coarsen_ratio=DEFAULT_COARSEN_RATIO, cooldown_steps=DEFAULT_ADAPT_COOLDOWN_STEPS, protect_collar=true, protect_bridges=true, enable_far_coarsen=true, max_passes=4, min_cells=4, extra_f64=nothing, max_planes=DEFAULT_MAX_PLANES, max_vertices=DEFAULT_MAX_VERTICES) -> (EulerState, Int)
 
-Detect sliver cells violating `config.sliver_min_factor * cell_h`, delete a
+Detect geometric sliver cells violating `config.sliver_min_factor * cell_h` and,
+when `h_target` is provided, over-resolved non-collar, non-bridge, off-cooldown
+interior cells satisfying `h_i < coarsen_ratio * h_target[i]`. Delete a
 deterministic 2-hop independent set on-device while holding virtual ambient
-sites fixed, and conservatively redistribute `V_del * U_del` among immediate
-Voronoi neighbors weighted by each neighbor's exact post-deletion volume gain
-`dV_k`. Returns `(new_state, n_merged)`.
+sites fixed, conservatively redistribute `V_del * U_del` among immediate Voronoi
+neighbors weighted by exact post-deletion volume gain `dV_k` (`< 1e-13`
+conservation), and apply anti-thrashing cooldown to absorbing neighbors. Returns
+`(new_state, n_merged)` (or `(new_state, n_merged, compacted_h_target)` when
+`return_h_target=true`).
 """
 function cull_sliver_cells!(
     active::ActiveSetState,
@@ -2359,19 +2463,29 @@ function cull_sliver_cells!(
     domain::AbstractDomain,
     sdf::AbstractFluidSDF,
     config::ActiveSetConfig;
+    h_target::Union{Nothing, AbstractVector{Float64}} = nothing,
+    coarsen_ratio::Float64 = DEFAULT_COARSEN_RATIO,
+    cooldown_steps::Integer = DEFAULT_ADAPT_COOLDOWN_STEPS,
+    protect_collar::Bool = true,
+    protect_bridges::Bool = true,
     enable_far_coarsen::Bool = true,
     max_passes::Integer = 4,
+    min_cells::Integer = 4,
+    return_h_target::Bool = false,
     max_planes::Integer = DEFAULT_MAX_PLANES,
     max_vertices::Integer = DEFAULT_MAX_VERTICES,
 )
     backend = KernelAbstractions.get_backend(active.gen_x)
     cur_state = state
+    cur_h_target = h_target
     total_merged = 0
     collar_r = active_collar_radius(config)
+    use_metric = h_target !== nothing
 
     for _ in 1:Int(max_passes)
         n_cells = length(active.gen_x)
-        n_cells <= 4 && break
+        n_cells <= Int(min_cells) && break
+        ensure_active_cooldown!(active)
 
         step_pre = build_active_static_step(
             active, 1.0, domain;
@@ -2383,59 +2497,120 @@ function cull_sliver_cells!(
         vol_pre = step_pre.vol_mid
 
         sliver_cand = zeros_device(backend, Int32, n_cells)
-        detect_sliver_candidates_kernel!(backend)(
-            sliver_cand,
-            vol_pre,
-            active.cell_h,
-            active.gen_x,
-            active.gen_y,
-            active.gen_z,
-            graph_pre.cell_face_offsets,
-            graph_pre.cell_face_ids,
-            graph_pre.cell_face_sign,
-            graph_pre.face_owner,
-            graph_pre.face_neighbor,
-            graph_pre.face_tag,
-            step_pre.face_dist,
-            domain,
-            sdf,
-            config.sliver_min_factor,
-            config.far_coarsen_factor,
-            collar_r,
-            enable_far_coarsen;
-            ndrange = n_cells,
-        )
-        if Int(sum(sliver_cand)) == 0
-            break
-        end
-
         win1 = zeros_device(backend, Int32, n_cells)
-        select_1hop_sliver_winners_kernel!(backend)(
-            win1,
-            sliver_cand,
-            vol_pre,
-            graph_pre.cell_face_offsets,
-            graph_pre.cell_face_ids,
-            graph_pre.cell_face_sign,
-            graph_pre.face_owner,
-            graph_pre.face_neighbor,
-            graph_pre.face_tag;
-            ndrange = n_cells,
-        )
-
         donor_id = zeros_device(backend, Int32, n_cells)
-        assign_sliver_donor_kernel!(backend)(
-            donor_id,
-            win1,
-            vol_pre,
-            graph_pre.cell_face_offsets,
-            graph_pre.cell_face_ids,
-            graph_pre.cell_face_sign,
-            graph_pre.face_owner,
-            graph_pre.face_neighbor,
-            graph_pre.face_tag;
-            ndrange = n_cells,
-        )
+
+        if use_metric && cur_h_target !== nothing && length(cur_h_target) == n_cells
+            dim, slab_thick, _ = detect_mesh_dimension(active.gen_x, active.gen_y, active.gen_z, domain)
+            is_collar = zeros_device(backend, Int32, n_cells)
+            if protect_collar
+                mark_wall_collar_cells!(is_collar, active, graph_pre, domain, sdf; collar_radius = collar_r)
+            end
+            is_bridge = zeros_device(backend, Int32, n_cells)
+            if protect_bridges
+                mark_bridge_cells!(is_bridge, graph_pre)
+            end
+            rank_key = allocate_device(backend, Float64, n_cells)
+            detect_coarsen_and_sliver_candidates_kernel!(backend)(
+                sliver_cand,
+                rank_key,
+                vol_pre,
+                active.cell_h,
+                cur_h_target,
+                is_collar,
+                is_bridge,
+                active.adapt_cooldown,
+                graph_pre.cell_face_offsets,
+                graph_pre.cell_face_ids,
+                graph_pre.cell_face_sign,
+                graph_pre.face_owner,
+                graph_pre.face_neighbor,
+                graph_pre.face_tag,
+                step_pre.face_dist,
+                dim,
+                slab_thick,
+                config.sliver_min_factor,
+                coarsen_ratio,
+                protect_collar,
+                protect_bridges;
+                ndrange = n_cells,
+            )
+            Int(sum(sliver_cand)) == 0 && break
+
+            select_1hop_priority_winners_kernel!(backend)(
+                win1,
+                sliver_cand,
+                rank_key,
+                graph_pre.cell_face_offsets,
+                graph_pre.cell_face_ids,
+                graph_pre.cell_face_sign,
+                graph_pre.face_owner,
+                graph_pre.face_neighbor,
+                graph_pre.face_tag;
+                ndrange = n_cells,
+            )
+            assign_priority_donor_kernel!(backend)(
+                donor_id,
+                win1,
+                rank_key,
+                graph_pre.cell_face_offsets,
+                graph_pre.cell_face_ids,
+                graph_pre.cell_face_sign,
+                graph_pre.face_owner,
+                graph_pre.face_neighbor,
+                graph_pre.face_tag;
+                ndrange = n_cells,
+            )
+        else
+            detect_sliver_candidates_kernel!(backend)(
+                sliver_cand,
+                vol_pre,
+                active.cell_h,
+                active.gen_x,
+                active.gen_y,
+                active.gen_z,
+                graph_pre.cell_face_offsets,
+                graph_pre.cell_face_ids,
+                graph_pre.cell_face_sign,
+                graph_pre.face_owner,
+                graph_pre.face_neighbor,
+                graph_pre.face_tag,
+                step_pre.face_dist,
+                domain,
+                sdf,
+                config.sliver_min_factor,
+                config.far_coarsen_factor,
+                collar_r,
+                enable_far_coarsen;
+                ndrange = n_cells,
+            )
+            Int(sum(sliver_cand)) == 0 && break
+
+            select_1hop_sliver_winners_kernel!(backend)(
+                win1,
+                sliver_cand,
+                vol_pre,
+                graph_pre.cell_face_offsets,
+                graph_pre.cell_face_ids,
+                graph_pre.cell_face_sign,
+                graph_pre.face_owner,
+                graph_pre.face_neighbor,
+                graph_pre.face_tag;
+                ndrange = n_cells,
+            )
+            assign_sliver_donor_kernel!(backend)(
+                donor_id,
+                win1,
+                vol_pre,
+                graph_pre.cell_face_offsets,
+                graph_pre.cell_face_ids,
+                graph_pre.cell_face_sign,
+                graph_pre.face_owner,
+                graph_pre.face_neighbor,
+                graph_pre.face_tag;
+                ndrange = n_cells,
+            )
+        end
 
         del_mask = zeros_device(backend, Int32, n_cells)
         select_2hop_sliver_winners_kernel!(backend)(
@@ -2453,6 +2628,13 @@ function cull_sliver_cells!(
 
         n_del = Int(sum(del_mask))
         n_del == 0 && break
+        max_allow = max(0, n_cells - Int(min_cells))
+        if n_del > max_allow
+            max_allow == 0 && break
+            p_pref = cumsum(del_mask)
+            clamp_prune_mask_kernel!(backend)(del_mask, p_pref, Int32(max_allow); ndrange = n_cells)
+            n_del = max_allow
+        end
 
         keep_mask = allocate_device(backend, Int32, n_cells)
         invert_mask_kernel!(backend)(keep_mask, del_mask; ndrange = n_cells)
@@ -2463,14 +2645,13 @@ function cull_sliver_cells!(
         old_to_new = allocate_device(backend, Int32, n_cells)
         build_old_to_new_map_kernel!(backend)(old_to_new, keep_mask, keep_end; ndrange = n_cells)
 
-        ensure_active_cooldown!(active)
+        old_cd = active.adapt_cooldown
         new_gx = allocate_device(backend, Float64, n_keep)
         new_gy = allocate_device(backend, Float64, n_keep)
         new_gz = allocate_device(backend, Float64, n_keep)
         new_ch = allocate_device(backend, Float64, n_keep)
         new_id = allocate_device(backend, UInt64, n_keep)
         new_qs = allocate_device(backend, Int32, n_keep)
-        new_cd = allocate_device(backend, Int32, n_keep)
 
         compact_by_mask_4f_kernel!(backend)(
             new_gx, new_gy, new_gz, new_ch,
@@ -2480,7 +2661,11 @@ function cull_sliver_cells!(
         )
         compact_by_mask_u64_kernel!(backend)(new_id, active.gen_id, keep_mask, keep_end; ndrange = n_cells)
         compact_by_mask_i32_kernel!(backend)(new_qs, active.quiescent_steps, keep_mask, keep_end; ndrange = n_cells)
-        compact_by_mask_i32_kernel!(backend)(new_cd, active.adapt_cooldown, keep_mask, keep_end; ndrange = n_cells)
+        if cur_h_target !== nothing && length(cur_h_target) == n_cells
+            new_ht = allocate_device(backend, Float64, n_keep)
+            compact_by_mask_f_kernel!(backend)(new_ht, cur_h_target, keep_mask, keep_end; ndrange = n_cells)
+            cur_h_target = new_ht
+        end
 
         active.gen_x = new_gx
         active.gen_y = new_gy
@@ -2488,7 +2673,6 @@ function cull_sliver_cells!(
         active.cell_h = new_ch
         active.gen_id = new_id
         active.quiescent_steps = new_qs
-        active.adapt_cooldown = new_cd
 
         step_post = build_active_static_step(
             active, 1.0, domain;
@@ -2515,9 +2699,13 @@ function cull_sliver_cells!(
         )
 
         next_state = EulerState(backend, n_keep)
+        next_cd = allocate_device(backend, Int32, n_keep)
+        cd_apply = use_metric ? Int32(max(0, cooldown_steps)) : Int32(0)
         redistribute_deleted_slivers_kernel!(backend)(
             next_state.rho, next_state.rhou, next_state.rhov, next_state.rhow, next_state.rhoE,
+            next_cd,
             cur_state.rho, cur_state.rhou, cur_state.rhov, cur_state.rhow, cur_state.rhoE,
+            old_cd,
             keep_mask, old_to_new, del_mask, del_gain_sum,
             vol_pre, vol_post,
             graph_pre.cell_face_offsets,
@@ -2525,14 +2713,19 @@ function cull_sliver_cells!(
             graph_pre.cell_face_sign,
             graph_pre.face_owner,
             graph_pre.face_neighbor,
-            graph_pre.face_tag;
+            graph_pre.face_tag,
+            cd_apply;
             ndrange = n_cells,
         )
 
+        active.adapt_cooldown = next_cd
         cur_state = next_state
         total_merged += n_del
     end
 
+    if return_h_target
+        return (cur_state, total_merged, cur_h_target)
+    end
     return (cur_state, total_merged)
 end
 
@@ -5259,12 +5452,1499 @@ end
 end
 
 """
-    adapt_active_set!(active, state, eos, ref, domain, sdf, config; step=nothing, res_config=nothing, res_field=nothing, max_cells=..., enable_spawn=true, enable_prune=true, enable_sliver_cull=true, enable_body_refine=true, enable_far_coarsen=true, enable_topology_cleanup=true, enable_pinhole_closing=true, refresh_ambient=true, min_cells=16, cooldown_steps=DEFAULT_ADAPT_COOLDOWN_STEPS, tier2_x=nothing, tier2_y=nothing, tier2_z=nothing, tier2_h=nothing, tier2_rho=nothing, max_planes=DEFAULT_MAX_PLANES, max_vertices=DEFAULT_MAX_VERTICES) -> (EulerState, ActiveSetAdaptStats)
+    compute_metric_lloyd_velocity!(ugen_x, ugen_y, ugen_z, ufluid_x, ufluid_y, ufluid_z, gen_x, gen_y, gen_z, step, dt; h_target=nothing, cell_h=nothing, beta_max=0.35, metric_weight=0.5, max_step_fraction=0.25, shear_rate=nothing)
+
+Compute bounded quasi-Lagrangian generator velocities directly from a
+`MovingVoronoiStep` on-device (`CPU()` and `CUDABackend()`). Combines geometric
+Voronoi centroid relaxation with a scale-invariant, wall-safe metric-weighted
+drift biasing generators smoothly toward finer `h_target`.
+"""
+function compute_metric_lloyd_velocity!(
+    ugen_x::AbstractVector{Float64},
+    ugen_y::AbstractVector{Float64},
+    ugen_z::AbstractVector{Float64},
+    ufluid_x::AbstractVector{Float64},
+    ufluid_y::AbstractVector{Float64},
+    ufluid_z::AbstractVector{Float64},
+    gen_x::AbstractVector{Float64},
+    gen_y::AbstractVector{Float64},
+    gen_z::AbstractVector{Float64},
+    step::MovingVoronoiStep,
+    dt::Float64;
+    h_target::Union{Nothing, AbstractVector{Float64}} = nothing,
+    cell_h::Union{Nothing, AbstractVector{Float64}} = nothing,
+    beta_max::Float64 = 0.35,
+    metric_weight::Float64 = 0.5,
+    max_step_fraction::Float64 = 0.25,
+    shear_rate::Union{Nothing, AbstractVector{Float64}} = nothing,
+)
+    dt > 0.0 || error("dt must be strictly positive.")
+    graph = step.graph_mid
+    n_cells = Int(graph.n_cells)
+    n_cells == 0 && return nothing
+    backend = KernelAbstractions.get_backend(ugen_x)
+    has_shear = shear_rate !== nothing
+    shear_arr = has_shear ? shear_rate : step.vol_mid
+    has_metric = (h_target !== nothing) && (length(h_target) == n_cells) && (metric_weight != 0.0)
+    h_arr = has_metric ? h_target : step.vol_mid
+    use_graph_rad = cell_h === nothing
+    rad_arr = use_graph_rad ? step.vol_mid : cell_h
+
+    compute_metric_lloyd_velocity_kernel!(backend)(
+        ugen_x,
+        ugen_y,
+        ugen_z,
+        ufluid_x,
+        ufluid_y,
+        ufluid_z,
+        gen_x,
+        gen_y,
+        gen_z,
+        step.centroid_x_mid,
+        step.centroid_y_mid,
+        step.centroid_z_mid,
+        rad_arr,
+        false,
+        use_graph_rad,
+        step.vol_mid,
+        shear_arr,
+        has_shear,
+        h_arr,
+        has_metric,
+        graph.cell_face_offsets,
+        graph.cell_face_ids,
+        graph.cell_face_sign,
+        graph.face_owner,
+        graph.face_neighbor,
+        graph.face_tag,
+        graph.face_area,
+        graph.face_nx,
+        graph.face_ny,
+        graph.face_nz,
+        step.face_dist,
+        dt,
+        beta_max,
+        metric_weight,
+        max_step_fraction;
+        ndrange = n_cells,
+    )
+    return nothing
+end
+
+@inline function canonicalize_unit_dir(ex::Float64, ey::Float64, ez::Float64, slab_axis::Int32)
+    if slab_axis == Int32(1)
+        ex = 0.0
+    elseif slab_axis == Int32(2)
+        ey = 0.0
+    elseif slab_axis == Int32(3)
+        ez = 0.0
+    end
+    mag = sqrt(ex * ex + ey * ey + ez * ez)
+    if mag <= 1.0e-30
+        if slab_axis == Int32(1)
+            return (0.0, 1.0, 0.0)
+        else
+            return (1.0, 0.0, 0.0)
+        end
+    end
+    inv_m = 1.0 / mag
+    ex *= inv_m
+    ey *= inv_m
+    ez *= inv_m
+    flip = if abs(ex) > 1.0e-12
+        ex < 0.0
+    elseif abs(ey) > 1.0e-12
+        ey < 0.0
+    else
+        ez < 0.0
+    end
+    return flip ? (-ex, -ey, -ez) : (ex, ey, ez)
+end
+
+@inline function dominant_eigenvector_sym2x2(a::Float64, b::Float64, d::Float64)
+    tr = a + d
+    if tr <= 1.0e-30
+        return (1.0, 0.0, 1.0, 0.0)
+    end
+    diff = a - d
+    disc = sqrt(diff * diff + 4.0 * b * b)
+    lam_max = 0.5 * (tr + disc)
+    lam_min = max(0.5 * (tr - disc), 1.0e-30)
+    elong = lam_max / lam_min
+    if abs(b) > 1.0e-14 * tr
+        vx = lam_max - d
+        vy = b
+        inv_n = 1.0 / max(sqrt(vx * vx + vy * vy), 1.0e-30)
+        return (vx * inv_n, vy * inv_n, elong, lam_max)
+    elseif a >= d
+        return (1.0, 0.0, elong, lam_max)
+    else
+        return (0.0, 1.0, elong, lam_max)
+    end
+end
+
+@inline function dominant_eigenvector_sym3x3(
+    axx::Float64,
+    axy::Float64,
+    axz::Float64,
+    ayy::Float64,
+    ayz::Float64,
+    azz::Float64,
+    slab_axis::Int32,
+)
+    if slab_axis == Int32(3)
+        vx, vy, elong, lmax = dominant_eigenvector_sym2x2(axx, axy, ayy)
+        ex, ey, ez = canonicalize_unit_dir(vx, vy, 0.0, slab_axis)
+        return (ex, ey, ez, elong, lmax)
+    elseif slab_axis == Int32(2)
+        vx, vz, elong, lmax = dominant_eigenvector_sym2x2(axx, axz, azz)
+        ex, ey, ez = canonicalize_unit_dir(vx, 0.0, vz, slab_axis)
+        return (ex, ey, ez, elong, lmax)
+    elseif slab_axis == Int32(1)
+        vy, vz, elong, lmax = dominant_eigenvector_sym2x2(ayy, ayz, azz)
+        ex, ey, ez = canonicalize_unit_dir(0.0, vy, vz, slab_axis)
+        return (ex, ey, ez, elong, lmax)
+    end
+
+    tr = axx + ayy + azz
+    if tr <= 1.0e-30
+        return (1.0, 0.0, 0.0, 1.0, 0.0)
+    end
+
+    vx = 1.0; vy = 0.37; vz = 0.19
+    if ayy >= axx && ayy >= azz
+        vx = 0.37; vy = 1.0; vz = 0.19
+    elseif azz >= axx && azz >= ayy
+        vx = 0.19; vy = 0.37; vz = 1.0
+    end
+    inv_v = 1.0 / sqrt(vx * vx + vy * vy + vz * vz)
+    vx *= inv_v; vy *= inv_v; vz *= inv_v
+
+    shift = 1.0e-12 * tr
+    for _ in Int32(1):Int32(10)
+        wx = (axx + shift) * vx + axy * vy + axz * vz
+        wy = axy * vx + (ayy + shift) * vy + ayz * vz
+        wz = axz * vx + ayz * vy + (azz + shift) * vz
+        wm = sqrt(wx * wx + wy * wy + wz * wz)
+        if wm <= 1.0e-30
+            break
+        end
+        inv_w = 1.0 / wm
+        vx = wx * inv_w
+        vy = wy * inv_w
+        vz = wz * inv_w
+    end
+
+    lam_max = vx * (axx * vx + axy * vy + axz * vz) +
+              vy * (axy * vx + ayy * vy + ayz * vz) +
+              vz * (axz * vx + ayz * vy + azz * vz)
+    lam_other = max(0.5 * (tr - lam_max), 1.0e-30)
+    elong = lam_max / lam_other
+    ex, ey, ez = canonicalize_unit_dir(vx, vy, vz, Int32(0))
+    return (ex, ey, ez, elong, lam_max)
+end
+
+@kernel function propose_interior_splits_kernel!(
+    split_cand,
+    rank_key,
+    rho_need_out,
+    child1_x,
+    child1_y,
+    child1_z,
+    child2_x,
+    child2_y,
+    child2_z,
+    child_h,
+    @Const(gen_x),
+    @Const(gen_y),
+    @Const(gen_z),
+    @Const(centroid_x),
+    @Const(centroid_y),
+    @Const(centroid_z),
+    @Const(vol),
+    @Const(cell_h),
+    @Const(h_target),
+    @Const(adapt_cooldown),
+    @Const(is_frontier),
+    @Const(rho),
+    @Const(u),
+    @Const(v),
+    @Const(w),
+    @Const(p),
+    @Const(c_sound),
+    @Const(drho_dx), @Const(drho_dy), @Const(drho_dz),
+    @Const(du_dx), @Const(du_dy), @Const(du_dz),
+    @Const(dv_dx), @Const(dv_dy), @Const(dv_dz),
+    @Const(dw_dx), @Const(dw_dy), @Const(dw_dz),
+    @Const(dp_dx), @Const(dp_dy), @Const(dp_dz),
+    @Const(psi_shock),
+    has_psi_shock::Bool,
+    @Const(cell_face_offsets),
+    @Const(cell_face_ids),
+    @Const(cell_face_sign),
+    @Const(face_owner),
+    @Const(face_neighbor),
+    @Const(face_tag),
+    @Const(face_area),
+    @Const(face_nx),
+    @Const(face_ny),
+    @Const(face_nz),
+    @Const(face_cx),
+    @Const(face_cy),
+    @Const(face_cz),
+    @Const(face_dist),
+    domain::AbstractDomain,
+    sdf::AbstractFluidSDF,
+    dim::Int32,
+    slab_thickness::Float64,
+    slab_axis::Int32,
+    split_ratio::Float64,
+)
+    c = Int32(@index(Global))
+    @inbounds begin
+        vc = vol[c]
+        ht = h_target[c]
+        if vc <= 0.0 || !isfinite(ht) || ht <= 0.0 ||
+           adapt_cooldown[c] > Int32(0) || is_frontier[c] == Int32(1)
+            split_cand[c] = Int32(0)
+            rank_key[c] = Inf
+            rho_need_out[c] = 0.0
+            return
+        end
+
+        h_act = cell_characteristic_length(vc, dim, slab_thickness)
+        rn = h_act / max(ht, 1.0e-30)
+        rho_need_out[c] = rn
+        if rn <= split_ratio
+            split_cand[c] = Int32(0)
+            rank_key[c] = Inf
+            return
+        end
+
+        s = cell_face_offsets[c]
+        e = cell_face_offsets[c + Int32(1)] - Int32(1)
+        cx_c = centroid_x[c]
+        cy_c = centroid_y[c]
+        cz_c = centroid_z[c]
+        off_x = cx_c - gen_x[c]
+        off_y = cy_c - gen_y[c]
+        off_z = cz_c - gen_z[c]
+
+        rc = max(rho[c], 1.0e-30)
+        pc = max(p[c], 1.0e-30)
+        cc = max(c_sound[c], 1.0e-30)
+        u_mag = sqrt(u[c] * u[c] + v[c] * v[c] + w[c] * w[c])
+        u_scale_loc = max(u_mag, cc)
+        inv_r = 1.0 / rc
+        inv_p = 1.0 / pc
+        inv_u = 1.0 / max(u_scale_loc, 1.0e-30)
+
+        grx = drho_dx[c]; gry = drho_dy[c]; grz = drho_dz[c]
+        gux = du_dx[c];   guy = du_dy[c];   guz = du_dz[c]
+        gvx = dv_dx[c];   gvy = dv_dy[c];   gvz = dv_dz[c]
+        gwx = dw_dx[c];   gwy = dw_dy[c];   gwz = dw_dz[c]
+        gpx = dp_dx[c];   gpy = dp_dy[c];   gpz = dp_dz[c]
+
+        cxx = 0.0; cxy = 0.0; cxz = 0.0; cyy = 0.0; cyz = 0.0; czz = 0.0
+        hxx = (gpx * gpx) * (inv_p * inv_p) + (grx * grx) * (inv_r * inv_r) +
+              (gux * gux + gvx * gvx + gwx * gwx) * (inv_u * inv_u)
+        hxy = (gpx * gpy) * (inv_p * inv_p) + (grx * gry) * (inv_r * inv_r) +
+              (gux * guy + gvx * gvy + gwx * gwy) * (inv_u * inv_u)
+        hxz = (gpx * gpz) * (inv_p * inv_p) + (grx * grz) * (inv_r * inv_r) +
+              (gux * guz + gvx * gvz + gwx * gwz) * (inv_u * inv_u)
+        hyy = (gpy * gpy) * (inv_p * inv_p) + (gry * gry) * (inv_r * inv_r) +
+              (guy * guy + gvy * gvy + gwy * gwy) * (inv_u * inv_u)
+        hyz = (gpy * gpz) * (inv_p * inv_p) + (gry * grz) * (inv_r * inv_r) +
+              (guy * guz + gvy * gvz + gwy * gwz) * (inv_u * inv_u)
+        hzz = (gpz * gpz) * (inv_p * inv_p) + (grz * grz) * (inv_r * inv_r) +
+              (guz * guz + gvz * gvz + gwz * gwz) * (inv_u * inv_u)
+
+        has_int = false
+        for idx in s:e
+            f = cell_face_ids[idx]
+            tag = face_tag[f]
+            sgn = Float64(cell_face_sign[idx])
+            nx = sgn * face_nx[f]
+            ny = sgn * face_ny[f]
+            nz = sgn * face_nz[f]
+            af = face_area[f]
+            if tag == FACE_INTERIOR || tag == FACE_PERIODIC
+                nbr = cell_face_sign[idx] > Int8(0) ? face_neighbor[f] : face_owner[f]
+                if nbr <= Int32(0) || nbr == c
+                    continue
+                end
+                has_int = true
+                df = face_dist[f]
+                d_n = max(0.5 * df - (off_x * nx + off_y * ny + off_z * nz), 0.0)
+                rx = d_n * nx
+                ry = d_n * ny
+                rz = d_n * nz
+                if slab_axis == Int32(1)
+                    rx = 0.0
+                elseif slab_axis == Int32(2)
+                    ry = 0.0
+                elseif slab_axis == Int32(3)
+                    rz = 0.0
+                end
+                cxx += af * rx * rx; cxy += af * rx * ry; cxz += af * rx * rz
+                cyy += af * ry * ry; cyz += af * ry * rz; czz += af * rz * rz
+
+                if df > 1.0e-30
+                    dgr = (drho_dx[nbr] - grx)^2 + (drho_dy[nbr] - gry)^2 + (drho_dz[nbr] - grz)^2
+                    dgp = (dp_dx[nbr] - gpx)^2 + (dp_dy[nbr] - gpy)^2 + (dp_dz[nbr] - gpz)^2
+                    dgu = (du_dx[nbr] - gux)^2 + (du_dy[nbr] - guy)^2 + (du_dz[nbr] - guz)^2 +
+                          (dv_dx[nbr] - gvx)^2 + (dv_dy[nbr] - gvy)^2 + (dv_dz[nbr] - gvz)^2 +
+                          (dw_dx[nbr] - gwx)^2 + (dw_dy[nbr] - gwy)^2 + (dw_dz[nbr] - gwz)^2
+                    jump_w = (dgr * (inv_r * inv_r) + dgp * (inv_p * inv_p) + dgu * (inv_u * inv_u)) * (h_act * h_act / max(df * df, 1.0e-30))
+                    dnx = slab_axis == Int32(1) ? 0.0 : nx
+                    dny = slab_axis == Int32(2) ? 0.0 : ny
+                    dnz = slab_axis == Int32(3) ? 0.0 : nz
+                    hxx += jump_w * dnx * dnx; hxy += jump_w * dnx * dny; hxz += jump_w * dnx * dnz
+                    hyy += jump_w * dny * dny; hyz += jump_w * dny * dnz; hzz += jump_w * dnz * dnz
+                end
+            elseif tag == FACE_SOLID_WALL
+                d_n = max((face_cx[f] - cx_c) * nx + (face_cy[f] - cy_c) * ny + (face_cz[f] - cz_c) * nz, 0.0)
+                rx = d_n * nx
+                ry = d_n * ny
+                rz = d_n * nz
+                if slab_axis == Int32(1)
+                    rx = 0.0
+                elseif slab_axis == Int32(2)
+                    ry = 0.0
+                elseif slab_axis == Int32(3)
+                    rz = 0.0
+                end
+                cxx += af * rx * rx; cxy += af * rx * ry; cxz += af * rx * rz
+                cyy += af * ry * ry; cyz += af * ry * rz; czz += af * rz * rz
+            end
+        end
+
+        if !has_int
+            split_cand[c] = Int32(0)
+            rank_key[c] = Inf
+            return
+        end
+
+        egx, egy, egz, elong, _ = dominant_eigenvector_sym3x3(cxx, cxy, cxz, cyy, cyz, czz, slab_axis)
+        ex = egx; ey = egy; ez = egz
+
+        if elong <= 1.45
+            gpx_p = slab_axis == Int32(1) ? 0.0 : gpx
+            gpy_p = slab_axis == Int32(2) ? 0.0 : gpy
+            gpz_p = slab_axis == Int32(3) ? 0.0 : gpz
+            gp_mag = sqrt(gpx_p * gpx_p + gpy_p * gpy_p + gpz_p * gpz_p)
+            is_shock_dir = (has_psi_shock && psi_shock[c] > 0.25) || (gp_mag * h_act * inv_p > 0.05)
+            if is_shock_dir && gp_mag > 1.0e-30
+                ex, ey, ez = canonicalize_unit_dir(gpx_p, gpy_p, gpz_p, slab_axis)
+            else
+                ehx, ehy, ehz, _, h_lmax = dominant_eigenvector_sym3x3(hxx, hxy, hxz, hyy, hyz, hzz, slab_axis)
+                if h_lmax * h_act * h_act > 1.0e-12
+                    ex = ehx; ey = ehy; ez = ehz
+                end
+            end
+        end
+
+        r_plus = 4.0 * h_act
+        r_minus = 4.0 * h_act
+        found_p = false
+        found_m = false
+        for idx in s:e
+            f = cell_face_ids[idx]
+            tag = face_tag[f]
+            sgn = Float64(cell_face_sign[idx])
+            nx = sgn * face_nx[f]
+            ny = sgn * face_ny[f]
+            nz = sgn * face_nz[f]
+            if tag == FACE_INTERIOR || tag == FACE_PERIODIC
+                nbr = cell_face_sign[idx] > Int8(0) ? face_neighbor[f] : face_owner[f]
+                if nbr <= Int32(0) || nbr == c
+                    continue
+                end
+                d_n = max(0.5 * face_dist[f] - (off_x * nx + off_y * ny + off_z * nz), 0.0)
+            else
+                d_n = max((face_cx[f] - cx_c) * nx + (face_cy[f] - cy_c) * ny + (face_cz[f] - cz_c) * nz, 0.0)
+            end
+            proj = nx * ex + ny * ey + nz * ez
+            if proj > 0.15
+                t_hit = d_n / proj
+                if !found_p || t_hit < r_plus
+                    r_plus = t_hit
+                    found_p = true
+                end
+            elseif proj < -0.15
+                t_hit = d_n / (-proj)
+                if !found_m || t_hit < r_minus
+                    r_minus = t_hit
+                    found_m = true
+                end
+            end
+        end
+        if !found_p
+            r_plus = 0.5 * h_act
+        end
+        if !found_m
+            r_minus = 0.5 * h_act
+        end
+        r_lim = min(r_plus, r_minus)
+        delta = min(0.5 * r_lim, 0.45 * h_act)
+        h_ch = min(cell_h[c], max(ht, 0.5 * h_act))
+        if h_ch <= 0.0 || !isfinite(h_ch)
+            h_ch = 0.5 * h_act
+        end
+
+        ok = false
+        x1 = cx_c; y1 = cy_c; z1 = cz_c
+        x2 = cx_c; y2 = cy_c; z2 = cz_c
+        for _ in Int32(1):Int32(5)
+            if delta < 0.05 * h_act
+                break
+            end
+            x1 = wrap_periodic_coord(cx_c - delta * ex, domain.xmin, domain.xmax, domain.periodic_x)
+            y1 = wrap_periodic_coord(cy_c - delta * ey, domain.ymin, domain.ymax, domain.periodic_y)
+            z1 = wrap_periodic_coord(cz_c - delta * ez, domain.zmin, domain.zmax, domain.periodic_z)
+            x2 = wrap_periodic_coord(cx_c + delta * ex, domain.xmin, domain.xmax, domain.periodic_x)
+            y2 = wrap_periodic_coord(cy_c + delta * ey, domain.ymin, domain.ymax, domain.periodic_y)
+            z2 = wrap_periodic_coord(cz_c + delta * ez, domain.zmin, domain.zmax, domain.periodic_z)
+            if point_inside_domain_and_sdf(domain, sdf, x1, y1, z1) &&
+               point_inside_domain_and_sdf(domain, sdf, x2, y2, z2)
+                phi1, _, _, _ = eval_sdf(sdf, x1, y1, z1)
+                phi2, _, _, _ = eval_sdf(sdf, x2, y2, z2)
+                if (!isfinite(phi1) || phi1 >= 0.25 * h_ch) && (!isfinite(phi2) || phi2 >= 0.25 * h_ch)
+                    ok = true
+                    break
+                end
+            end
+            delta *= 0.5
+        end
+
+        if ok
+            child1_x[c] = x1
+            child1_y[c] = y1
+            child1_z[c] = z1
+            child2_x[c] = x2
+            child2_y[c] = y2
+            child2_z[c] = z2
+            child_h[c] = h_ch
+            split_cand[c] = Int32(1)
+            rank_key[c] = -rn
+        else
+            split_cand[c] = Int32(0)
+            rank_key[c] = Inf
+        end
+    end
+end
+
+@kernel function assign_split_owner_kernel!(
+    owner_split,
+    @Const(split_mask),
+    @Const(cell_face_offsets),
+    @Const(cell_face_ids),
+    @Const(cell_face_sign),
+    @Const(face_owner),
+    @Const(face_neighbor),
+    @Const(face_tag),
+)
+    c = Int32(@index(Global))
+    @inbounds begin
+        if split_mask[c] == Int32(1)
+            owner_split[c] = c
+            return
+        end
+        found = Int32(0)
+        s = cell_face_offsets[c]
+        e = cell_face_offsets[c + Int32(1)] - Int32(1)
+        for idx in s:e
+            f = cell_face_ids[idx]
+            tag = face_tag[f]
+            if tag == FACE_INTERIOR || tag == FACE_PERIODIC
+                nbr = cell_face_sign[idx] > Int8(0) ? face_neighbor[f] : face_owner[f]
+                if nbr > Int32(0) && nbr != c && split_mask[nbr] == Int32(1)
+                    found = nbr
+                    break
+                end
+            end
+        end
+        owner_split[c] = found
+    end
+end
+
+@kernel function enforce_3hop_split_independence_kernel!(
+    split_out,
+    @Const(split_in),
+    @Const(owner_split),
+    @Const(rank_key),
+    @Const(cell_face_offsets),
+    @Const(cell_face_ids),
+    @Const(cell_face_sign),
+    @Const(face_owner),
+    @Const(face_neighbor),
+    @Const(face_tag),
+)
+    p = Int32(@index(Global))
+    @inbounds begin
+        if split_in[p] == Int32(0)
+            split_out[p] = Int32(0)
+            return
+        end
+        kp = rank_key[p]
+        sp = cell_face_offsets[p]
+        ep = cell_face_offsets[p + Int32(1)] - Int32(1)
+        for idx in sp:ep
+            f = cell_face_ids[idx]
+            tag = face_tag[f]
+            if tag == FACE_INTERIOR || tag == FACE_PERIODIC
+                k = cell_face_sign[idx] > Int8(0) ? face_neighbor[f] : face_owner[f]
+                if k > Int32(0) && k != p
+                    sk = cell_face_offsets[k]
+                    ek = cell_face_offsets[k + Int32(1)] - Int32(1)
+                    for idx2 in sk:ek
+                        f2 = cell_face_ids[idx2]
+                        t2 = face_tag[f2]
+                        if t2 == FACE_INTERIOR || t2 == FACE_PERIODIC
+                            m = cell_face_sign[idx2] > Int8(0) ? face_neighbor[f2] : face_owner[f2]
+                            if m > Int32(0) && m != p && m != k
+                                q = owner_split[m]
+                                if q > Int32(0) && q != p
+                                    kq = rank_key[q]
+                                    if (kq < kp) || (kq == kp && q < p)
+                                        split_out[p] = Int32(0)
+                                        return
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        split_out[p] = Int32(1)
+    end
+end
+
+@kernel function apply_interior_splits_to_active_kernel!(
+    new_gx,
+    new_gy,
+    new_gz,
+    new_ch,
+    new_id,
+    new_qs,
+    new_cd,
+    new_ht,
+    new_psi,
+    has_psi::Bool,
+    split_sibling,
+    new_to_parent,
+    @Const(old_gx),
+    @Const(old_gy),
+    @Const(old_gz),
+    @Const(old_ch),
+    @Const(old_id),
+    @Const(old_qs),
+    @Const(old_cd),
+    @Const(old_ht),
+    @Const(old_psi),
+    @Const(split_mask),
+    @Const(split_pref),
+    @Const(child1_x),
+    @Const(child1_y),
+    @Const(child1_z),
+    @Const(child2_x),
+    @Const(child2_y),
+    @Const(child2_z),
+    @Const(child_h),
+    n_old::Int32,
+    next_gen_id::UInt64,
+    cooldown_steps::Int32,
+)
+    c = Int32(@index(Global))
+    @inbounds begin
+        if split_mask[c] == Int32(1)
+            pos = split_pref[c]
+            c2 = n_old + pos
+            h_ch = child_h[c]
+
+            new_gx[c] = child1_x[c]
+            new_gy[c] = child1_y[c]
+            new_gz[c] = child1_z[c]
+            new_ch[c] = h_ch
+            new_id[c] = old_id[c]
+            new_qs[c] = Int32(0)
+            new_cd[c] = cooldown_steps
+            new_ht[c] = old_ht[c]
+
+            new_gx[c2] = child2_x[c]
+            new_gy[c2] = child2_y[c]
+            new_gz[c2] = child2_z[c]
+            new_ch[c2] = h_ch
+            new_id[c2] = next_gen_id + UInt64(pos - Int32(1))
+            new_qs[c2] = Int32(0)
+            new_cd[c2] = cooldown_steps
+            new_ht[c2] = old_ht[c]
+
+            if has_psi
+                new_psi[c] = old_psi[c]
+                new_psi[c2] = old_psi[c]
+            end
+
+            split_sibling[c] = c2
+            new_to_parent[c] = c
+            new_to_parent[c2] = c
+        else
+            new_gx[c] = old_gx[c]
+            new_gy[c] = old_gy[c]
+            new_gz[c] = old_gz[c]
+            new_ch[c] = old_ch[c]
+            new_id[c] = old_id[c]
+            new_qs[c] = old_qs[c]
+            new_cd[c] = old_cd[c]
+            new_ht[c] = old_ht[c]
+            if has_psi
+                new_psi[c] = old_psi[c]
+            end
+            split_sibling[c] = Int32(0)
+            new_to_parent[c] = Int32(0)
+        end
+    end
+end
+
+@kernel function remap_nonsplit_neighbors_kernel!(
+    rho_out,
+    rhou_out,
+    rhov_out,
+    rhow_out,
+    rhoE_out,
+    grow_parent,
+    shrink_area_sum,
+    @Const(rho_in),
+    @Const(rhou_in),
+    @Const(rhov_in),
+    @Const(rhow_in),
+    @Const(rhoE_in),
+    @Const(split_mask),
+    @Const(new_to_parent),
+    @Const(vol_pre),
+    @Const(vol_post),
+    @Const(pre_offsets),
+    @Const(pre_face_ids),
+    @Const(pre_face_sign),
+    @Const(pre_owner),
+    @Const(pre_neighbor),
+    @Const(pre_tag),
+    @Const(post_offsets),
+    @Const(post_face_ids),
+    @Const(post_face_sign),
+    @Const(post_owner),
+    @Const(post_neighbor),
+    @Const(post_tag),
+    @Const(post_area),
+)
+    k = Int32(@index(Global))
+    @inbounds begin
+        if split_mask[k] == Int32(1)
+            grow_parent[k] = Int32(0)
+            shrink_area_sum[k] = 0.0
+            return
+        end
+
+        v0 = vol_pre[k]
+        v1 = vol_post[k]
+        dv = v1 - v0
+
+        if dv > 0.0
+            p_found = Int32(0)
+            s_pre = pre_offsets[k]
+            e_pre = pre_offsets[k + Int32(1)] - Int32(1)
+            for idx in s_pre:e_pre
+                f = pre_face_ids[idx]
+                tag = pre_tag[f]
+                if tag == FACE_INTERIOR || tag == FACE_PERIODIC
+                    nbr = pre_face_sign[idx] > Int8(0) ? pre_neighbor[f] : pre_owner[f]
+                    if nbr > Int32(0) && nbr != k && split_mask[nbr] == Int32(1)
+                        p_found = nbr
+                        break
+                    end
+                end
+            end
+            if p_found == Int32(0)
+                s_post = post_offsets[k]
+                e_post = post_offsets[k + Int32(1)] - Int32(1)
+                best_a = 0.0
+                for idx in s_post:e_post
+                    f = post_face_ids[idx]
+                    tag = post_tag[f]
+                    if tag == FACE_INTERIOR || tag == FACE_PERIODIC
+                        nbr = post_face_sign[idx] > Int8(0) ? post_neighbor[f] : post_owner[f]
+                        if nbr > Int32(0) && nbr != k
+                            par = new_to_parent[nbr]
+                            if par > Int32(0) && post_area[f] > best_a
+                                best_a = post_area[f]
+                                p_found = par
+                            end
+                        end
+                    end
+                end
+            end
+
+            grow_parent[k] = p_found
+            shrink_area_sum[k] = 0.0
+            if p_found > Int32(0) && v1 > 0.0
+                inv_v1 = 1.0 / v1
+                rho_out[k] = (v0 * rho_in[k] + dv * rho_in[p_found]) * inv_v1
+                rhou_out[k] = (v0 * rhou_in[k] + dv * rhou_in[p_found]) * inv_v1
+                rhov_out[k] = (v0 * rhov_in[k] + dv * rhov_in[p_found]) * inv_v1
+                rhow_out[k] = (v0 * rhow_in[k] + dv * rhow_in[p_found]) * inv_v1
+                rhoE_out[k] = (v0 * rhoE_in[k] + dv * rhoE_in[p_found]) * inv_v1
+            else
+                rho_out[k] = rho_in[k]
+                rhou_out[k] = rhou_in[k]
+                rhov_out[k] = rhov_in[k]
+                rhow_out[k] = rhow_in[k]
+                rhoE_out[k] = rhoE_in[k]
+            end
+        else
+            grow_parent[k] = Int32(0)
+            asum = 0.0
+            if dv < 0.0
+                s_post = post_offsets[k]
+                e_post = post_offsets[k + Int32(1)] - Int32(1)
+                for idx in s_post:e_post
+                    f = post_face_ids[idx]
+                    tag = post_tag[f]
+                    if tag == FACE_INTERIOR || tag == FACE_PERIODIC
+                        nbr = post_face_sign[idx] > Int8(0) ? post_neighbor[f] : post_owner[f]
+                        if nbr > Int32(0) && nbr != k && new_to_parent[nbr] > Int32(0)
+                            asum += post_area[f]
+                        end
+                    end
+                end
+            end
+            shrink_area_sum[k] = asum
+            rho_out[k] = rho_in[k]
+            rhou_out[k] = rhou_in[k]
+            rhov_out[k] = rhov_in[k]
+            rhow_out[k] = rhow_in[k]
+            rhoE_out[k] = rhoE_in[k]
+        end
+    end
+end
+
+@kernel function remap_split_children_kernel!(
+    rho_out,
+    rhou_out,
+    rhov_out,
+    rhow_out,
+    rhoE_out,
+    @Const(rho_in),
+    @Const(rhou_in),
+    @Const(rhov_in),
+    @Const(rhow_in),
+    @Const(rhoE_in),
+    @Const(prim_rho),
+    @Const(prim_u),
+    @Const(prim_v),
+    @Const(prim_w),
+    @Const(prim_p),
+    @Const(drho_dx), @Const(drho_dy), @Const(drho_dz),
+    @Const(du_dx), @Const(du_dy), @Const(du_dz),
+    @Const(dv_dx), @Const(dv_dy), @Const(dv_dz),
+    @Const(dw_dx), @Const(dw_dy), @Const(dw_dz),
+    @Const(dp_dx), @Const(dp_dy), @Const(dp_dz),
+    @Const(lim_rho),
+    @Const(lim_u),
+    @Const(lim_v),
+    @Const(lim_w),
+    @Const(lim_p),
+    @Const(split_mask),
+    @Const(split_sibling),
+    @Const(grow_parent),
+    @Const(shrink_area_sum),
+    @Const(vol_pre),
+    @Const(vol_post),
+    @Const(cx_pre), @Const(cy_pre), @Const(cz_pre),
+    @Const(cx_post), @Const(cy_post), @Const(cz_post),
+    @Const(pre_offsets),
+    @Const(pre_face_ids),
+    @Const(pre_face_sign),
+    @Const(pre_owner),
+    @Const(pre_neighbor),
+    @Const(pre_tag),
+    @Const(post_offsets),
+    @Const(post_face_ids),
+    @Const(post_face_sign),
+    @Const(post_owner),
+    @Const(post_neighbor),
+    @Const(post_tag),
+    @Const(post_area),
+    n_old::Int32,
+    lx::Float64,
+    ly::Float64,
+    lz::Float64,
+    periodic_x::Bool,
+    periodic_y::Bool,
+    periodic_z::Bool,
+    eos::IdealGasEOS,
+)
+    p = Int32(@index(Global))
+    @inbounds begin
+        if split_mask[p] == Int32(0)
+            return
+        end
+
+        c1 = p
+        c2 = split_sibling[p]
+        v1 = max(vol_post[c1], 1.0e-30)
+        v2 = max(vol_post[c2], 1.0e-30)
+        v_pair = v1 + v2
+        inv_vpair = 1.0 / v_pair
+
+        dv_out = 0.0
+        s_pre = pre_offsets[p]
+        e_pre = pre_offsets[p + Int32(1)] - Int32(1)
+        for idx in s_pre:e_pre
+            f = pre_face_ids[idx]
+            tag = pre_tag[f]
+            if tag == FACE_INTERIOR || tag == FACE_PERIODIC
+                k = pre_face_sign[idx] > Int8(0) ? pre_neighbor[f] : pre_owner[f]
+                if k > Int32(0) && k != p && split_mask[k] == Int32(0) && grow_parent[k] == p
+                    dup = false
+                    for prev in s_pre:(idx - Int32(1))
+                        fp = pre_face_ids[prev]
+                        tp = pre_tag[fp]
+                        if tp == FACE_INTERIOR || tp == FACE_PERIODIC
+                            kp = pre_face_sign[prev] > Int8(0) ? pre_neighbor[fp] : pre_owner[fp]
+                            if kp == k
+                                dup = true
+                                break
+                            end
+                        end
+                    end
+                    if !dup
+                        dv_out += max(vol_post[k] - vol_pre[k], 0.0)
+                    end
+                end
+            end
+        end
+
+        v_in = 0.0
+        mi_r = 0.0; mi_u = 0.0; mi_v = 0.0; mi_w = 0.0; mi_e = 0.0
+        for child_idx in (c1, c2)
+            s_post = post_offsets[child_idx]
+            e_post = post_offsets[child_idx + Int32(1)] - Int32(1)
+            for idx in s_post:e_post
+                f = post_face_ids[idx]
+                tag = post_tag[f]
+                if tag == FACE_INTERIOR || tag == FACE_PERIODIC
+                    k = post_face_sign[idx] > Int8(0) ? post_neighbor[f] : post_owner[f]
+                    if k > Int32(0) && k <= n_old && split_mask[k] == Int32(0)
+                        dv_lost = max(vol_pre[k] - vol_post[k], 0.0)
+                        asum = shrink_area_sum[k]
+                        if dv_lost > 0.0 && asum > 0.0
+                            w_dv = dv_lost * (post_area[f] / asum)
+                            v_in += w_dv
+                            mi_r += w_dv * rho_in[k]
+                            mi_u += w_dv * rhou_in[k]
+                            mi_v += w_dv * rhov_in[k]
+                            mi_w += w_dv * rhow_in[k]
+                            mi_e += w_dv * rhoE_in[k]
+                        end
+                    end
+                end
+            end
+        end
+
+        v_rem = vol_pre[p] - dv_out
+        dv_res = v_pair - (v_rem + v_in)
+        v_self = v_rem + dv_res
+
+        r_bar = (v_self * rho_in[p] + mi_r) * inv_vpair
+        ru_bar = (v_self * rhou_in[p] + mi_u) * inv_vpair
+        rv_bar = (v_self * rhov_in[p] + mi_v) * inv_vpair
+        rw_bar = (v_self * rhow_in[p] + mi_w) * inv_vpair
+        re_bar = (v_self * rhoE_in[p] + mi_e) * inv_vpair
+
+        ke_bar = r_bar > 0.0 ? 0.5 * (ru_bar * ru_bar + rv_bar * rv_bar + rw_bar * rw_bar) / r_bar : 0.0
+        p_bar = (eos.gamma - 1.0) * (re_bar - ke_bar)
+        if r_bar <= 1.0e-12 * prim_rho[p] || p_bar <= 1.0e-12 * prim_p[p]
+            r_bar = rho_in[p]
+            ru_bar = rhou_in[p]
+            rv_bar = rhov_in[p]
+            rw_bar = rhow_in[p]
+            re_bar = rhoE_in[p]
+            p_bar = prim_p[p]
+        end
+
+        dx1 = minimum_image_delta(cx_post[c1] - cx_pre[p], lx, periodic_x)
+        dy1 = minimum_image_delta(cy_post[c1] - cy_pre[p], ly, periodic_y)
+        dz1 = minimum_image_delta(cz_post[c1] - cz_pre[p], lz, periodic_z)
+        dx2 = minimum_image_delta(cx_post[c2] - cx_pre[p], lx, periodic_x)
+        dy2 = minimum_image_delta(cy_post[c2] - cy_pre[p], ly, periodic_y)
+        dz2 = minimum_image_delta(cz_post[c2] - cz_pre[p], lz, periodic_z)
+
+        ar = lim_rho[p]; au = lim_u[p]; av = lim_v[p]; aw = lim_w[p]; ap = lim_p[p]
+        dr1 = ar * (drho_dx[p] * dx1 + drho_dy[p] * dy1 + drho_dz[p] * dz1)
+        du1 = au * (du_dx[p] * dx1 + du_dy[p] * dy1 + du_dz[p] * dz1)
+        dv1 = av * (dv_dx[p] * dx1 + dv_dy[p] * dy1 + dv_dz[p] * dz1)
+        dw1 = aw * (dw_dx[p] * dx1 + dw_dy[p] * dy1 + dw_dz[p] * dz1)
+        dp1 = ap * (dp_dx[p] * dx1 + dp_dy[p] * dy1 + dp_dz[p] * dz1)
+
+        dr2 = ar * (drho_dx[p] * dx2 + drho_dy[p] * dy2 + drho_dz[p] * dz2)
+        du2 = au * (du_dx[p] * dx2 + du_dy[p] * dy2 + du_dz[p] * dz2)
+        dv2 = av * (dv_dx[p] * dx2 + dv_dy[p] * dy2 + dv_dz[p] * dz2)
+        dw2 = aw * (dw_dx[p] * dx2 + dw_dy[p] * dy2 + dw_dz[p] * dz2)
+        dp2 = ap * (dp_dx[p] * dx2 + dp_dy[p] * dy2 + dp_dz[p] * dz2)
+
+        rp = prim_rho[p]; up = prim_u[p]; vp = prim_v[p]; wp = prim_w[p]; pp = prim_p[p]
+        theta = 1.0
+        r_floor_p = 0.1 * rp
+        p_floor_p = 0.1 * pp
+        if rp + dr1 < r_floor_p && dr1 < 0.0
+            theta = min(theta, max(0.0, (rp - r_floor_p) / (-dr1)))
+        end
+        if rp + dr2 < r_floor_p && dr2 < 0.0
+            theta = min(theta, max(0.0, (rp - r_floor_p) / (-dr2)))
+        end
+        if pp + dp1 < p_floor_p && dp1 < 0.0
+            theta = min(theta, max(0.0, (pp - p_floor_p) / (-dp1)))
+        end
+        if pp + dp2 < p_floor_p && dp2 < 0.0
+            theta = min(theta, max(0.0, (pp - p_floor_p) / (-dp2)))
+        end
+
+        r1_rec = rp + theta * dr1
+        u1_rec = up + theta * du1
+        v1_rec = vp + theta * dv1
+        w1_rec = wp + theta * dw1
+        p1_rec = pp + theta * dp1
+
+        r2_rec = rp + theta * dr2
+        u2_rec = up + theta * du2
+        v2_rec = vp + theta * dv2
+        w2_rec = wp + theta * dw2
+        p2_rec = pp + theta * dp2
+
+        e1_rec = eos_total_energy(eos, r1_rec, u1_rec, v1_rec, w1_rec, p1_rec)
+        e2_rec = eos_total_energy(eos, r2_rec, u2_rec, v2_rec, w2_rec, p2_rec)
+
+        dUr = r2_rec - r1_rec
+        dUu = r2_rec * u2_rec - r1_rec * u1_rec
+        dUv = r2_rec * v2_rec - r1_rec * v1_rec
+        dUw = r2_rec * w2_rec - r1_rec * w1_rec
+        dUe = e2_rec - e1_rec
+
+        w1_f = v2 * inv_vpair
+        w2_f = v1 * inv_vpair
+        r_min_ok = max(1.0e-12 * r_bar, 0.05 * min(r_bar, min(r1_rec, r2_rec)))
+        p_min_ok = max(1.0e-12 * p_bar, 0.05 * min(p_bar, min(p1_rec, p2_rec)))
+
+        beta = 1.0
+        r1_f = r_bar; ru1_f = ru_bar; rv1_f = rv_bar; rw1_f = rw_bar; re1_f = re_bar
+        r2_f = r_bar; ru2_f = ru_bar; rv2_f = rv_bar; rw2_f = rw_bar; re2_f = re_bar
+        accepted = false
+        for _ in Int32(1):Int32(8)
+            r1_t = r_bar - beta * w1_f * dUr
+            ru1_t = ru_bar - beta * w1_f * dUu
+            rv1_t = rv_bar - beta * w1_f * dUv
+            rw1_t = rw_bar - beta * w1_f * dUw
+            re1_t = re_bar - beta * w1_f * dUe
+
+            r2_t = r_bar + beta * w2_f * dUr
+            ru2_t = ru_bar + beta * w2_f * dUu
+            rv2_t = rv_bar + beta * w2_f * dUv
+            rw2_t = rw_bar + beta * w2_f * dUw
+            re2_t = re_bar + beta * w2_f * dUe
+
+            p1_t = r1_t > 0.0 ? (eos.gamma - 1.0) * (re1_t - 0.5 * (ru1_t * ru1_t + rv1_t * rv1_t + rw1_t * rw1_t) / r1_t) : -1.0
+            p2_t = r2_t > 0.0 ? (eos.gamma - 1.0) * (re2_t - 0.5 * (ru2_t * ru2_t + rv2_t * rv2_t + rw2_t * rw2_t) / r2_t) : -1.0
+
+            if r1_t > r_min_ok && r2_t > r_min_ok && p1_t > p_min_ok && p2_t > p_min_ok
+                r1_f = r1_t; ru1_f = ru1_t; rv1_f = rv1_t; rw1_f = rw1_t; re1_f = re1_t
+                r2_f = r2_t; ru2_f = ru2_t; rv2_f = rv2_t; rw2_f = rw2_t; re2_f = re2_t
+                accepted = true
+                break
+            end
+            beta *= 0.5
+        end
+
+        if !accepted
+            r1_f = r_bar; ru1_f = ru_bar; rv1_f = rv_bar; rw1_f = rw_bar; re1_f = re_bar
+            r2_f = r_bar; ru2_f = ru_bar; rv2_f = rv_bar; rw2_f = rw_bar; re2_f = re_bar
+        end
+
+        rho_out[c1] = r1_f
+        rhou_out[c1] = ru1_f
+        rhov_out[c1] = rv1_f
+        rhow_out[c1] = rw1_f
+        rhoE_out[c1] = re1_f
+
+        rho_out[c2] = r2_f
+        rhou_out[c2] = ru2_f
+        rhov_out[c2] = rv2_f
+        rhow_out[c2] = rw2_f
+        rhoE_out[c2] = re2_f
+    end
+end
+
+@kernel function sync_cell_h_from_metric_kernel!(
+    cell_h,
+    @Const(vol),
+    @Const(h_target),
+    dim::Int32,
+    slab_thickness::Float64,
+    h_floor::Float64,
+    h_ceil::Float64,
+)
+    c = Int32(@index(Global))
+    @inbounds begin
+        h_act = cell_characteristic_length(vol[c], dim, slab_thickness)
+        ht = h_target[c]
+        hc = isfinite(ht) && ht > 0.0 ? clamp(ht, 0.70 * h_act, 1.35 * h_act) : h_act
+        cell_h[c] = clamp(hc, h_floor, h_ceil)
+    end
+end
+
+"""
+    split_interior_cells!(active, state, h_target, eos, domain, sdf, config; step=nothing, split_ratio=DEFAULT_SPLIT_RATIO, max_cells=typemax(Int64), gain_margin=DEFAULT_RECYCLE_GAIN_MARGIN, cooldown_steps=DEFAULT_ADAPT_COOLDOWN_STEPS, max_passes=2, ref=nothing, sensor=nothing, grow_flag=nothing, psi_shock=nothing, limiter=BarthJespersenLimiter(), collar_radius=active_collar_radius(config), min_cells=4, max_planes=DEFAULT_MAX_PLANES, max_vertices=DEFAULT_MAX_VERTICES) -> (EulerState, Int, Int)
+
+Perform 2-hop independent conservative interior cell splitting on-device for
+off-cooldown, non-frontier cells violating `h_i > split_ratio * h_target[i]`.
+Replaces each winning generator `i` with a symmetric child pair
+`x_{c,i} +/- delta * e_hat` aligned with the principal refinement direction
+(longest cell axis when elongated, `grad(p)` at shocks, or dominant 1-ring
+gradient-jump Hessian eigenvector), holds virtual ambient sites fixed (zero
+ambient mixing), and remaps conserved states via limited WLSQ linear
+reconstruction plus an exact local 1-ring conservative volume correction
+(`< 1e-13` conservation, `< 1e-13` free-stream preservation, strict density and
+pressure positivity). When `N_cur + N_split > max_cells` and `ref` is provided,
+conservatively recycles low-need donors satisfying `rho_want > gain_margin * rho_donor`
+to fund highest-need splits without exceeding `max_cells`. Returns
+`(new_state, n_split, n_recycled)`.
+"""
+function split_interior_cells!(
+    active::ActiveSetState,
+    state::EulerState,
+    h_target::AbstractVector{Float64},
+    eos::IdealGasEOS,
+    domain::AbstractDomain,
+    sdf::AbstractFluidSDF,
+    config::ActiveSetConfig;
+    step::Union{Nothing, MovingVoronoiStep} = nothing,
+    split_ratio::Float64 = DEFAULT_SPLIT_RATIO,
+    max_cells::Integer = typemax(Int64),
+    gain_margin::Float64 = DEFAULT_RECYCLE_GAIN_MARGIN,
+    cooldown_steps::Integer = DEFAULT_ADAPT_COOLDOWN_STEPS,
+    max_passes::Integer = 2,
+    ref::Union{Nothing, ActiveSetReference} = nothing,
+    sensor::Union{Nothing, AbstractVector{Float64}} = nothing,
+    grow_flag::Union{Nothing, AbstractVector{Int32}} = nothing,
+    psi_shock::Union{Nothing, AbstractVector{Float64}} = nothing,
+    limiter::AbstractSlopeLimiter = BarthJespersenLimiter(),
+    collar_radius::Float64 = active_collar_radius(config),
+    min_cells::Integer = 4,
+    max_planes::Integer = DEFAULT_MAX_PLANES,
+    max_vertices::Integer = DEFAULT_MAX_VERTICES,
+)
+    backend = KernelAbstractions.get_backend(active.gen_x)
+    ensure_active_cooldown!(active)
+    cur_state = state
+    cur_ht = copy(h_target)
+    cur_psi = psi_shock === nothing ? nothing : copy(psi_shock)
+    cur_sensor = sensor === nothing ? nothing : copy(sensor)
+    cur_grow = grow_flag === nothing ? nothing : copy(grow_flag)
+    cur_step = step
+    cap_cells = Int64(max_cells)
+    total_split = 0
+    total_recycled = 0
+
+    lx = domain.periodic_x ? (domain.xmax - domain.xmin) : 1.0
+    ly = domain.periodic_y ? (domain.ymax - domain.ymin) : 1.0
+    lz = domain.periodic_z ? (domain.zmax - domain.zmin) : 1.0
+
+    for pass in 1:Int(max_passes)
+        n_old = length(active.gen_x)
+        n_old == 0 && break
+        length(cur_ht) == n_old || break
+        ensure_active_cooldown!(active)
+
+        if cur_step === nothing || pass > 1 || length(cur_step.vol_mid) != n_old
+            cur_step = build_active_static_step(
+                active, 1.0, domain;
+                sdf = sdf,
+                max_planes = max_planes,
+                max_vertices = max_vertices,
+            )
+        end
+        graph_pre = cur_step.graph_mid
+        vol_pre = pass == 1 ? cur_step.vol_end : cur_step.vol_mid
+
+        dim, slab_thick, slab_axis = detect_mesh_dimension(active.gen_x, active.gen_y, active.gen_z, domain)
+
+        is_frontier = zeros_device(backend, Int32, n_old)
+        mark_frontier_cells_kernel!(backend)(
+            is_frontier,
+            graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.face_tag;
+            ndrange = n_old,
+        )
+
+        prim_pre = PrimitiveState(backend, n_old)
+        conserved_to_primitive!(prim_pre, cur_state, eos)
+        grads_pre = PrimitiveGradients(backend, n_old)
+        compute_wlsq_gradients!(
+            grads_pre, prim_pre, graph_pre,
+            cur_step.gen_x_mid, cur_step.gen_y_mid, cur_step.gen_z_mid,
+            cur_step.centroid_x_mid, cur_step.centroid_y_mid, cur_step.centroid_z_mid,
+            cur_step.face_dist,
+        )
+
+        has_psi = cur_psi !== nothing && length(cur_psi) == n_old
+        psi_arr = has_psi ? cur_psi : vol_pre
+
+        split_cand = zeros_device(backend, Int32, n_old)
+        rank_key = allocate_device(backend, Float64, n_old)
+        rho_need = allocate_device(backend, Float64, n_old)
+        c1x = allocate_device(backend, Float64, n_old)
+        c1y = allocate_device(backend, Float64, n_old)
+        c1z = allocate_device(backend, Float64, n_old)
+        c2x = allocate_device(backend, Float64, n_old)
+        c2y = allocate_device(backend, Float64, n_old)
+        c2z = allocate_device(backend, Float64, n_old)
+        ch_out = allocate_device(backend, Float64, n_old)
+
+        propose_interior_splits_kernel!(backend)(
+            split_cand, rank_key, rho_need,
+            c1x, c1y, c1z, c2x, c2y, c2z, ch_out,
+            cur_step.gen_x_mid, cur_step.gen_y_mid, cur_step.gen_z_mid,
+            cur_step.centroid_x_mid, cur_step.centroid_y_mid, cur_step.centroid_z_mid,
+            vol_pre, active.cell_h, cur_ht, active.adapt_cooldown, is_frontier,
+            prim_pre.rho, prim_pre.u, prim_pre.v, prim_pre.w, prim_pre.p, prim_pre.c,
+            grads_pre.drho_dx, grads_pre.drho_dy, grads_pre.drho_dz,
+            grads_pre.du_dx, grads_pre.du_dy, grads_pre.du_dz,
+            grads_pre.dv_dx, grads_pre.dv_dy, grads_pre.dv_dz,
+            grads_pre.dw_dx, grads_pre.dw_dy, grads_pre.dw_dz,
+            grads_pre.dp_dx, grads_pre.dp_dy, grads_pre.dp_dz,
+            psi_arr, has_psi,
+            graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.cell_face_sign,
+            graph_pre.face_owner, graph_pre.face_neighbor, graph_pre.face_tag,
+            graph_pre.face_area, graph_pre.face_nx, graph_pre.face_ny, graph_pre.face_nz,
+            graph_pre.face_cx, graph_pre.face_cy, graph_pre.face_cz,
+            cur_step.face_dist,
+            domain, sdf,
+            dim, slab_thick, slab_axis, split_ratio;
+            ndrange = n_old,
+        )
+        Int(sum(split_cand)) == 0 && break
+
+        win1 = zeros_device(backend, Int32, n_old)
+        select_1hop_priority_winners_kernel!(backend)(
+            win1, split_cand, rank_key,
+            graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.cell_face_sign,
+            graph_pre.face_owner, graph_pre.face_neighbor, graph_pre.face_tag;
+            ndrange = n_old,
+        )
+        donor_id = zeros_device(backend, Int32, n_old)
+        assign_priority_donor_kernel!(backend)(
+            donor_id, win1, rank_key,
+            graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.cell_face_sign,
+            graph_pre.face_owner, graph_pre.face_neighbor, graph_pre.face_tag;
+            ndrange = n_old,
+        )
+        split_mask2 = zeros_device(backend, Int32, n_old)
+        select_2hop_sliver_winners_kernel!(backend)(
+            split_mask2, win1, donor_id,
+            graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.cell_face_sign,
+            graph_pre.face_owner, graph_pre.face_neighbor, graph_pre.face_tag;
+            ndrange = n_old,
+        )
+        owner_split = zeros_device(backend, Int32, n_old)
+        assign_split_owner_kernel!(backend)(
+            owner_split, split_mask2,
+            graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.cell_face_sign,
+            graph_pre.face_owner, graph_pre.face_neighbor, graph_pre.face_tag;
+            ndrange = n_old,
+        )
+        split_mask = zeros_device(backend, Int32, n_old)
+        enforce_3hop_split_independence_kernel!(backend)(
+            split_mask, split_mask2, owner_split, rank_key,
+            graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.cell_face_sign,
+            graph_pre.face_owner, graph_pre.face_neighbor, graph_pre.face_tag;
+            ndrange = n_old,
+        )
+
+        n_avail = Int(sum(split_mask))
+        n_avail == 0 && break
+
+        headroom = max(0, Int(cap_cells - Int64(n_old)))
+        if n_avail > headroom && ref !== nothing
+            n_need_rec = n_avail - headroom
+            masked_key = allocate_device(backend, Float64, n_old)
+            mask_rank_key_kernel!(backend)(masked_key, split_mask, rank_key; ndrange = n_old)
+            perm_desc = sortperm(masked_key)
+
+            want_all_rho = allocate_device(backend, Float64, n_avail)
+            gather_float64_kernel!(backend)(want_all_rho, rho_need, perm_desc; ndrange = n_avail)
+            want_rem = headroom == 0 ? want_all_rho : copy(view(want_all_rho, (headroom + 1):n_avail))
+
+            sens_use = if cur_sensor !== nothing && length(cur_sensor) == n_old
+                cur_sensor
+            else
+                zeros_device(backend, Float64, n_old)
+            end
+            grow_use = if cur_grow !== nothing && length(cur_grow) == n_old
+                cur_grow
+            else
+                zeros_device(backend, Int32, n_old)
+            end
+
+            cur_state, _, n_harv, cur_ht, cur_sensor, cur_grow = _harvest_recycle_donors_impl!(
+                active, cur_state, cur_ht, sens_use, grow_use, eos, ref, domain, sdf, config;
+                max_harvest = n_need_rec,
+                step = cur_step,
+                want_rho_desc = want_rem,
+                gain_margin = gain_margin,
+                collar_radius = collar_radius,
+                cooldown_steps = cooldown_steps,
+                min_cells = min(Int(min_cells), Int(cap_cells)),
+                max_planes = max_planes,
+                max_vertices = max_vertices,
+            )
+            total_recycled += n_harv
+            if n_harv > 0
+                cur_psi = nothing
+                cur_step = build_active_static_step(
+                    active, 1.0, domain;
+                    sdf = sdf, max_planes = max_planes, max_vertices = max_vertices,
+                )
+                n_old = length(active.gen_x)
+                graph_pre = cur_step.graph_mid
+                vol_pre = cur_step.vol_mid
+
+                is_frontier = zeros_device(backend, Int32, n_old)
+                mark_frontier_cells_kernel!(backend)(
+                    is_frontier,
+                    graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.face_tag;
+                    ndrange = n_old,
+                )
+                prim_pre = PrimitiveState(backend, n_old)
+                conserved_to_primitive!(prim_pre, cur_state, eos)
+                grads_pre = PrimitiveGradients(backend, n_old)
+                compute_wlsq_gradients!(
+                    grads_pre, prim_pre, graph_pre,
+                    cur_step.gen_x_mid, cur_step.gen_y_mid, cur_step.gen_z_mid,
+                    cur_step.centroid_x_mid, cur_step.centroid_y_mid, cur_step.centroid_z_mid,
+                    cur_step.face_dist,
+                )
+                has_psi = false
+                psi_arr = vol_pre
+                split_cand = zeros_device(backend, Int32, n_old)
+                rank_key = allocate_device(backend, Float64, n_old)
+                rho_need = allocate_device(backend, Float64, n_old)
+                c1x = allocate_device(backend, Float64, n_old)
+                c1y = allocate_device(backend, Float64, n_old)
+                c1z = allocate_device(backend, Float64, n_old)
+                c2x = allocate_device(backend, Float64, n_old)
+                c2y = allocate_device(backend, Float64, n_old)
+                c2z = allocate_device(backend, Float64, n_old)
+                ch_out = allocate_device(backend, Float64, n_old)
+                propose_interior_splits_kernel!(backend)(
+                    split_cand, rank_key, rho_need,
+                    c1x, c1y, c1z, c2x, c2y, c2z, ch_out,
+                    cur_step.gen_x_mid, cur_step.gen_y_mid, cur_step.gen_z_mid,
+                    cur_step.centroid_x_mid, cur_step.centroid_y_mid, cur_step.centroid_z_mid,
+                    vol_pre, active.cell_h, cur_ht, active.adapt_cooldown, is_frontier,
+                    prim_pre.rho, prim_pre.u, prim_pre.v, prim_pre.w, prim_pre.p, prim_pre.c,
+                    grads_pre.drho_dx, grads_pre.drho_dy, grads_pre.drho_dz,
+                    grads_pre.du_dx, grads_pre.du_dy, grads_pre.du_dz,
+                    grads_pre.dv_dx, grads_pre.dv_dy, grads_pre.dv_dz,
+                    grads_pre.dw_dx, grads_pre.dw_dy, grads_pre.dw_dz,
+                    grads_pre.dp_dx, grads_pre.dp_dy, grads_pre.dp_dz,
+                    psi_arr, false,
+                    graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.cell_face_sign,
+                    graph_pre.face_owner, graph_pre.face_neighbor, graph_pre.face_tag,
+                    graph_pre.face_area, graph_pre.face_nx, graph_pre.face_ny, graph_pre.face_nz,
+                    graph_pre.face_cx, graph_pre.face_cy, graph_pre.face_cz,
+                    cur_step.face_dist,
+                    domain, sdf,
+                    dim, slab_thick, slab_axis, split_ratio;
+                    ndrange = n_old,
+                )
+                Int(sum(split_cand)) == 0 && break
+                win1 = zeros_device(backend, Int32, n_old)
+                select_1hop_priority_winners_kernel!(backend)(
+                    win1, split_cand, rank_key,
+                    graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.cell_face_sign,
+                    graph_pre.face_owner, graph_pre.face_neighbor, graph_pre.face_tag;
+                    ndrange = n_old,
+                )
+                donor_id = zeros_device(backend, Int32, n_old)
+                assign_priority_donor_kernel!(backend)(
+                    donor_id, win1, rank_key,
+                    graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.cell_face_sign,
+                    graph_pre.face_owner, graph_pre.face_neighbor, graph_pre.face_tag;
+                    ndrange = n_old,
+                )
+                split_mask2 = zeros_device(backend, Int32, n_old)
+                select_2hop_sliver_winners_kernel!(backend)(
+                    split_mask2, win1, donor_id,
+                    graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.cell_face_sign,
+                    graph_pre.face_owner, graph_pre.face_neighbor, graph_pre.face_tag;
+                    ndrange = n_old,
+                )
+                owner_split = zeros_device(backend, Int32, n_old)
+                assign_split_owner_kernel!(backend)(
+                    owner_split, split_mask2,
+                    graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.cell_face_sign,
+                    graph_pre.face_owner, graph_pre.face_neighbor, graph_pre.face_tag;
+                    ndrange = n_old,
+                )
+                split_mask = zeros_device(backend, Int32, n_old)
+                enforce_3hop_split_independence_kernel!(backend)(
+                    split_mask, split_mask2, owner_split, rank_key,
+                    graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.cell_face_sign,
+                    graph_pre.face_owner, graph_pre.face_neighbor, graph_pre.face_tag;
+                    ndrange = n_old,
+                )
+                n_avail = Int(sum(split_mask))
+                n_avail == 0 && break
+            end
+        end
+
+        allow_now = max(0, Int(cap_cells - Int64(n_old)))
+        n_split = min(n_avail, allow_now)
+        n_split <= 0 && break
+
+        if n_split < n_avail
+            masked_key = allocate_device(backend, Float64, n_old)
+            mask_rank_key_kernel!(backend)(masked_key, split_mask, rank_key; ndrange = n_old)
+            perm_top = sortperm(masked_key)
+            fill!(split_mask, Int32(0))
+            select_top_k_from_perm_kernel!(backend)(split_mask, perm_top; ndrange = n_split)
+        end
+
+        lim_pre = PrimitiveLimiters(backend, n_old)
+        compute_slope_limiters!(
+            lim_pre, prim_pre, grads_pre, graph_pre, vol_pre,
+            cur_step.gen_x_mid, cur_step.gen_y_mid, cur_step.gen_z_mid,
+            cur_step.centroid_x_mid, cur_step.centroid_y_mid, cur_step.centroid_z_mid,
+            cur_step.face_dist, limiter,
+        )
+
+        split_pref = cumsum(split_mask)
+        n_new = n_old + n_split
+
+        new_gx = allocate_device(backend, Float64, n_new)
+        new_gy = allocate_device(backend, Float64, n_new)
+        new_gz = allocate_device(backend, Float64, n_new)
+        new_ch = allocate_device(backend, Float64, n_new)
+        new_id = allocate_device(backend, UInt64, n_new)
+        new_qs = allocate_device(backend, Int32, n_new)
+        new_cd = allocate_device(backend, Int32, n_new)
+        new_ht = allocate_device(backend, Float64, n_new)
+        new_psi = has_psi ? allocate_device(backend, Float64, n_new) : new_ht
+        split_sibling = zeros_device(backend, Int32, n_old)
+        new_to_parent = zeros_device(backend, Int32, n_new)
+
+        apply_interior_splits_to_active_kernel!(backend)(
+            new_gx, new_gy, new_gz, new_ch, new_id, new_qs, new_cd,
+            new_ht, new_psi, has_psi,
+            split_sibling, new_to_parent,
+            active.gen_x, active.gen_y, active.gen_z, active.cell_h,
+            active.gen_id, active.quiescent_steps, active.adapt_cooldown,
+            cur_ht, psi_arr,
+            split_mask, split_pref,
+            c1x, c1y, c1z, c2x, c2y, c2z, ch_out,
+            Int32(n_old), active.next_gen_id, Int32(max(0, cooldown_steps));
+            ndrange = n_old,
+        )
+
+        active.gen_x = new_gx
+        active.gen_y = new_gy
+        active.gen_z = new_gz
+        active.cell_h = new_ch
+        active.gen_id = new_id
+        active.quiescent_steps = new_qs
+        active.adapt_cooldown = new_cd
+        active.next_gen_id += UInt64(n_split)
+
+        step_post = build_active_static_step(
+            active, 1.0, domain;
+            sdf = sdf,
+            max_planes = max_planes,
+            max_vertices = max_vertices,
+        )
+        graph_post = step_post.graph_mid
+        vol_post = step_post.vol_mid
+
+        next_state = EulerState(backend, n_new)
+        grow_parent = zeros_device(backend, Int32, n_old)
+        shrink_area_sum = zeros_device(backend, Float64, n_old)
+
+        remap_nonsplit_neighbors_kernel!(backend)(
+            next_state.rho, next_state.rhou, next_state.rhov, next_state.rhow, next_state.rhoE,
+            grow_parent, shrink_area_sum,
+            cur_state.rho, cur_state.rhou, cur_state.rhov, cur_state.rhow, cur_state.rhoE,
+            split_mask, new_to_parent,
+            vol_pre, vol_post,
+            graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.cell_face_sign,
+            graph_pre.face_owner, graph_pre.face_neighbor, graph_pre.face_tag,
+            graph_post.cell_face_offsets, graph_post.cell_face_ids, graph_post.cell_face_sign,
+            graph_post.face_owner, graph_post.face_neighbor, graph_post.face_tag,
+            graph_post.face_area;
+            ndrange = n_old,
+        )
+
+        remap_split_children_kernel!(backend)(
+            next_state.rho, next_state.rhou, next_state.rhov, next_state.rhow, next_state.rhoE,
+            cur_state.rho, cur_state.rhou, cur_state.rhov, cur_state.rhow, cur_state.rhoE,
+            prim_pre.rho, prim_pre.u, prim_pre.v, prim_pre.w, prim_pre.p,
+            grads_pre.drho_dx, grads_pre.drho_dy, grads_pre.drho_dz,
+            grads_pre.du_dx, grads_pre.du_dy, grads_pre.du_dz,
+            grads_pre.dv_dx, grads_pre.dv_dy, grads_pre.dv_dz,
+            grads_pre.dw_dx, grads_pre.dw_dy, grads_pre.dw_dz,
+            grads_pre.dp_dx, grads_pre.dp_dy, grads_pre.dp_dz,
+            lim_pre.rho, lim_pre.u, lim_pre.v, lim_pre.w, lim_pre.p,
+            split_mask, split_sibling, grow_parent, shrink_area_sum,
+            vol_pre, vol_post,
+            cur_step.centroid_x_mid, cur_step.centroid_y_mid, cur_step.centroid_z_mid,
+            step_post.centroid_x_mid, step_post.centroid_y_mid, step_post.centroid_z_mid,
+            graph_pre.cell_face_offsets, graph_pre.cell_face_ids, graph_pre.cell_face_sign,
+            graph_pre.face_owner, graph_pre.face_neighbor, graph_pre.face_tag,
+            graph_post.cell_face_offsets, graph_post.cell_face_ids, graph_post.cell_face_sign,
+            graph_post.face_owner, graph_post.face_neighbor, graph_post.face_tag,
+            graph_post.face_area,
+            Int32(n_old),
+            lx, ly, lz,
+            domain.periodic_x, domain.periodic_y, domain.periodic_z,
+            eos;
+            ndrange = n_old,
+        )
+
+        cur_state = next_state
+        cur_ht = new_ht
+        cur_psi = has_psi ? new_psi : nothing
+        if cur_sensor !== nothing && length(cur_sensor) == n_old
+            next_s = zeros_device(backend, Float64, n_new)
+            append_vec_f64_kernel!(backend)(next_s, cur_sensor, zeros_device(backend, Float64, n_split), Int32(n_old); ndrange = n_new)
+            cur_sensor = next_s
+        end
+        if cur_grow !== nothing && length(cur_grow) == n_old
+            next_g = zeros_device(backend, Int32, n_new)
+            append_quiescent_kernel!(backend)(next_g, cur_grow, Int32(n_old); ndrange = n_new)
+            cur_grow = next_g
+        end
+        cur_step = step_post
+        total_split += n_split
+    end
+
+    return (cur_state, total_split, total_recycled)
+end
+
+"""
+    adapt_active_set!(active, state, eos, ref, domain, sdf, config; step=nothing, res_config=nothing, res_field=nothing, max_cells=..., enable_spawn=true, enable_prune=true, enable_sliver_cull=true, enable_body_refine=(res_field===nothing), enable_interior_split=(res_field!==nothing), enable_far_coarsen=true, enable_topology_cleanup=true, enable_pinhole_closing=true, refresh_ambient=true, min_cells=16, cooldown_steps=DEFAULT_ADAPT_COOLDOWN_STEPS, split_max_passes=2, tier2_x=nothing, tier2_y=nothing, tier2_z=nothing, tier2_h=nothing, tier2_rho=nothing, max_planes=DEFAULT_MAX_PLANES, max_vertices=DEFAULT_MAX_VERTICES) -> (EulerState, ActiveSetAdaptStats)
 
 Execute one full on-device self-growing active-set lifecycle pass at the end of
 a time step:
-1. Decrement anti-thrashing `adapt_cooldown` counters and merge slivers
-   (`cull_sliver_cells!`),
+1. Decrement anti-thrashing `adapt_cooldown` counters and merge geometric
+   slivers plus (when `res_field` is provided) over-resolved interior cells
+   (`h_i < coarsen_ratio * h_target[i]`) via 2-hop `cull_sliver_cells!`,
 2. Evaluate perturbation/existence sensor `S_i` (or reuse `res_field.sensor_S`),
 3. Eliminate dangling whiskers (`cull_dangling_cells!`) and wall-detached debris
    components (`cull_detached_debris!`) while preserving developing dual-wall
@@ -5272,10 +6952,12 @@ a time step:
 4. Propagate `guard_hops` growth/keep bands with CSR morphological closing
    (`morphological_close_mask!`) and close enclosed internal geometric pinholes
    (`close_internal_pinholes!`) without bridging wide physical gaps,
-5. Fund Tier-1 mandatory frontier spawns and Tier-2 highest-`rho_need`
-   refinements/splits via priority-ranked conservative generator recycling when
-   `N_cur + N_want > max_cells` (strictly enforcing `N <= max_cells`, gain
-   margin `> 2.2`, cooldown hysteresis, and `< 1e-13` conservation),
+5. Fund Tier-1 mandatory frontier spawns, Tier-2 2-hop independent conservative
+   interior cell splits (`split_interior_cells!` when `h_i > split_ratio * h_i^*`),
+   and any external Tier-2 refinements via priority-ranked conservative
+   generator recycling when `N_cur + N_want > max_cells` (strictly enforcing
+   `N <= max_cells`, gain margin `> 2.2`, cooldown hysteresis, and `< 1e-13`
+   conservation),
 6. Execute hysteresis pruning of quiescent frontier cells outside wall collars
    and refresh the virtual ambient 1-ring frontier.
 """
@@ -5294,13 +6976,15 @@ function adapt_active_set!(
     enable_spawn::Bool = true,
     enable_prune::Bool = true,
     enable_sliver_cull::Bool = true,
-    enable_body_refine::Bool = true,
+    enable_body_refine::Bool = (res_field === nothing),
+    enable_interior_split::Bool = (res_field !== nothing),
     enable_far_coarsen::Bool = true,
     enable_topology_cleanup::Bool = true,
     enable_pinhole_closing::Bool = true,
     refresh_ambient::Bool = true,
     min_cells::Integer = 16,
     cooldown_steps::Integer = DEFAULT_ADAPT_COOLDOWN_STEPS,
+    split_max_passes::Integer = 2,
     tier2_x::Union{Nothing, AbstractVector{Float64}} = nothing,
     tier2_y::Union{Nothing, AbstractVector{Float64}} = nothing,
     tier2_z::Union{Nothing, AbstractVector{Float64}} = nothing,
@@ -5329,18 +7013,46 @@ function adapt_active_set!(
     wq = max(0.05 * config.h0, 1.0e-6)
     cap_cells = Int64(max_cells)
     gain_margin = res_config === nothing ? DEFAULT_RECYCLE_GAIN_MARGIN : res_config.recycle_gain_margin
+    split_ratio = res_config === nothing ? DEFAULT_SPLIT_RATIO : res_config.split_ratio
+    coarsen_ratio = res_config === nothing ? DEFAULT_COARSEN_RATIO : res_config.coarsen_ratio
     budget_scale = res_field === nothing ? 1.0 : res_field.budget_scale
     eps_grow_eff = res_config === nothing ? config.eps_grow : res_config.base_flow_tol
     eps_prune_eff = min(config.eps_prune, 0.5 * eps_grow_eff)
     collar_r = active_collar_radius(config)
 
+    has_res_ht = res_field !== nothing && length(res_field.h_target) == n_before
+    h_target_cur = has_res_ht ? copy(res_field.h_target) : copy(active.cell_h)
+    psi_shock_cur = (res_field !== nothing && length(res_field.psi_shock) == n_before) ? copy(res_field.psi_shock) : nothing
+
     if enable_sliver_cull && n_before > 4
-        cur_state, n_slivers = cull_sliver_cells!(
-            active, cur_state, domain, sdf, config;
-            enable_far_coarsen = enable_far_coarsen,
-            max_planes = max_planes,
-            max_vertices = max_vertices,
-        )
+        if has_res_ht
+            cur_state, n_slivers, h_target_cur = cull_sliver_cells!(
+                active, cur_state, domain, sdf, config;
+                h_target = h_target_cur,
+                coarsen_ratio = coarsen_ratio,
+                cooldown_steps = cooldown_steps,
+                protect_collar = true,
+                protect_bridges = true,
+                enable_far_coarsen = enable_far_coarsen,
+                min_cells = min(Int(min_cells), max(4, Int(min_cells))),
+                return_h_target = true,
+                max_planes = max_planes,
+                max_vertices = max_vertices,
+            )
+            if n_slivers > 0
+                psi_shock_cur = nothing
+            end
+        else
+            cur_state, n_slivers = cull_sliver_cells!(
+                active, cur_state, domain, sdf, config;
+                enable_far_coarsen = enable_far_coarsen,
+                max_planes = max_planes,
+                max_vertices = max_vertices,
+            )
+            if n_slivers > 0
+                h_target_cur = copy(active.cell_h)
+            end
+        end
     end
 
     cur_step = if step !== nothing && n_slivers == 0 && length(step.vol_end) == length(active.gen_x)
@@ -5355,10 +7067,8 @@ function adapt_active_set!(
     end
 
     n_cur = length(active.gen_x)
-    h_target_cur = if res_field !== nothing && length(res_field.h_target) == n_cur
-        copy(res_field.h_target)
-    else
-        copy(active.cell_h)
+    if length(h_target_cur) != n_cur
+        h_target_cur = copy(active.cell_h)
     end
 
     if enable_topology_cleanup && n_cur > 0
@@ -5373,6 +7083,7 @@ function adapt_active_set!(
         )
         if n_dangling_culled > 0
             did_refresh_amb = true
+            psi_shock_cur = nothing
             n_cur = length(active.gen_x)
             cur_step = build_active_static_step(
                 active, 1.0, domain;
@@ -5401,6 +7112,7 @@ function adapt_active_set!(
         )
         if n_debris_culled > 0
             did_refresh_amb = true
+            psi_shock_cur = nothing
             n_cur = length(active.gen_x)
             cur_step = build_active_static_step(
                 active, 1.0, domain;
@@ -5414,6 +7126,7 @@ function adapt_active_set!(
     end
 
     if enable_topology_cleanup && enable_pinhole_closing && n_cur > 0 && Int64(n_cur) < cap_cells
+        n_before_pin = n_cur
         cur_state, n_pinholes_closed = close_internal_pinholes!(
             active, cur_state, eos, ref, domain, sdf, config;
             vol_pre = cur_step.vol_end,
@@ -5424,12 +7137,20 @@ function adapt_active_set!(
         )
         if n_pinholes_closed > 0
             did_refresh_amb = true
+            psi_shock_cur = nothing
             n_cur = length(active.gen_x)
             cur_step = build_active_static_step(
                 active, 1.0, domain;
                 sdf = sdf, max_planes = max_planes, max_vertices = max_vertices,
             )
-            h_target_cur = copy(active.cell_h)
+            if length(h_target_cur) == n_before_pin
+                ext_ht = allocate_device(backend, Float64, n_cur)
+                pin_ch = copy(view(active.cell_h, (n_before_pin + 1):n_cur))
+                append_vec_f64_kernel!(backend)(ext_ht, h_target_cur, pin_ch, Int32(n_before_pin); ndrange = n_cur)
+                h_target_cur = ext_ht
+            else
+                h_target_cur = copy(active.cell_h)
+            end
             sensor = zeros_device(backend, Float64, n_cur)
             compute_perturbation_sensor!(sensor, cur_state, cur_step, eos, ref)
         end
@@ -5437,6 +7158,16 @@ function adapt_active_set!(
 
     graph_cur = cur_step.graph_mid
     vol_cur = cur_step.vol_end
+
+    if has_res_ht && n_cur > 0 && length(h_target_cur) == n_cur
+        dim_s, slab_s, _ = detect_mesh_dimension(active.gen_x, active.gen_y, active.gen_z, domain)
+        h_floor_s = res_config !== nothing && res_config.h_min > 0.0 ? res_config.h_min : 0.1 * config.h0
+        h_ceil_s = res_config !== nothing && isfinite(res_config.h_max) ? min(res_config.h_max, config.h_max) : config.h_max
+        sync_cell_h_from_metric_kernel!(backend)(
+            active.cell_h, vol_cur, h_target_cur, dim_s, slab_s, h_floor_s, h_ceil_s;
+            ndrange = n_cur,
+        )
+    end
 
     is_frontier = zeros_device(backend, Int32, n_cur)
     if n_cur > 0
@@ -5553,6 +7284,7 @@ function adapt_active_set!(
         )
         n_recycled += n_harv_cap
         if n_harv_cap > 0
+            psi_shock_cur = nothing
             n_cur = length(active.gen_x)
             cur_step = build_active_static_step(
                 active, 1.0, domain;
@@ -5703,6 +7435,7 @@ function adapt_active_set!(
                     )
                     n_recycled += n_harv_t1
                     if n_harv_t1 > 0
+                        psi_shock_cur = nothing
                         n_cur = length(active.gen_x)
                         prune_mask = zeros_device(backend, Int32, n_cur)
                     end
@@ -5722,6 +7455,7 @@ function adapt_active_set!(
                         take_prefix_4f_kernel!(backend)(tx, ty, tz, th, sx, sy, sz, sh, perm_t1; ndrange = n_spawned)
                         sx, sy, sz, sh = tx, ty, tz, th
                     end
+                    n_pre_sp = length(active.gen_x)
                     cur_state = _insert_candidates_conservatively!(
                         active, cur_state, vol_cur, sx, sy, sz, sh,
                         domain, sdf, config, eos, ref;
@@ -5730,7 +7464,18 @@ function adapt_active_set!(
                         max_vertices = max_vertices,
                     )
                     did_refresh_amb = true
-                    if n_valid_r > 0
+                    n_post_sp = length(active.gen_x)
+                    if length(h_target_cur) == n_pre_sp
+                        ext_ht = allocate_device(backend, Float64, n_post_sp)
+                        append_vec_f64_kernel!(backend)(ext_ht, h_target_cur, sh, Int32(n_pre_sp); ndrange = n_post_sp)
+                        h_target_cur = ext_ht
+                    end
+                    if psi_shock_cur !== nothing && length(psi_shock_cur) == n_pre_sp
+                        ext_psi = allocate_device(backend, Float64, n_post_sp)
+                        append_vec_f64_kernel!(backend)(ext_psi, psi_shock_cur, zeros_device(backend, Float64, n_spawned), Int32(n_pre_sp); ndrange = n_post_sp)
+                        psi_shock_cur = ext_psi
+                    end
+                    if n_valid_r > 0 || enable_interior_split
                         step_after_sp = build_active_static_step(
                             active, 1.0, domain;
                             sdf = sdf,
@@ -5738,10 +7483,9 @@ function adapt_active_set!(
                             max_vertices = max_vertices,
                         )
                         vol_cur = step_after_sp.vol_mid
-                        h_target_cur = copy(active.cell_h)
-                        sensor = zeros_device(backend, Float64, length(active.gen_x))
+                        sensor = zeros_device(backend, Float64, n_post_sp)
                         compute_perturbation_sensor!(sensor, cur_state, step_after_sp, eos, ref)
-                        grow_flag = zeros_device(backend, Int32, length(active.gen_x))
+                        grow_flag = zeros_device(backend, Int32, n_post_sp)
                         cur_step = step_after_sp
                     end
                 end
@@ -5749,7 +7493,7 @@ function adapt_active_set!(
         end
 
         if n_valid_r > 0
-            if n_spawned > 0 || n_recycled > 0
+            if n_spawned > 0 || n_recycled > 0 || n_refined > 0
                 grid_post_sp = build_spatial_grid(backend, active.gen_x, active.gen_y, active.gen_z, domain; target_per_cell = 4.0)
                 rm_keep = allocate_device(backend, Int32, n_valid_r)
                 filter_against_existing_for_refine!(
@@ -5781,7 +7525,7 @@ function adapt_active_set!(
                     min_spacing_factor = config.dedup_factor, world_quantum = wq,
                 )
                 if length(ax_r) > 0
-                    cur_state, n_refined, n_rec_t2 = recycle_and_insert_tier2!(
+                    cur_state, n_ref_t2, n_rec_t2 = recycle_and_insert_tier2!(
                         active, cur_state,
                         ax_r, ay_r, az_r, ah_r, ar_r,
                         h_target_cur, sensor, grow_flag,
@@ -5796,8 +7540,9 @@ function adapt_active_set!(
                         max_planes = max_planes,
                         max_vertices = max_vertices,
                     )
+                    n_refined += n_ref_t2
                     n_recycled += n_rec_t2
-                    if n_refined > 0 || n_rec_t2 > 0
+                    if n_ref_t2 > 0 || n_rec_t2 > 0
                         did_refresh_amb = true
                         if n_rec_t2 > 0
                             n_cur = length(active.gen_x)
@@ -5805,6 +7550,38 @@ function adapt_active_set!(
                         end
                     end
                 end
+            end
+        end
+    end
+
+    if enable_interior_split && length(active.gen_x) > 0 && length(h_target_cur) == length(active.gen_x)
+        cur_state, n_split_int, n_rec_int = split_interior_cells!(
+            active, cur_state, h_target_cur, eos, domain, sdf, config;
+            step = cur_step,
+            split_ratio = split_ratio,
+            max_cells = cap_cells,
+            gain_margin = gain_margin,
+            cooldown_steps = cooldown_steps,
+            max_passes = split_max_passes,
+            ref = ref,
+            sensor = sensor,
+            grow_flag = grow_flag,
+            psi_shock = psi_shock_cur,
+            collar_radius = collar_r,
+            min_cells = min(Int(min_cells), Int(cap_cells)),
+            max_planes = max_planes,
+            max_vertices = max_vertices,
+        )
+        n_refined += n_split_int
+        n_recycled += n_rec_int
+        if n_split_int > 0 || n_rec_int > 0
+            cur_step = build_active_static_step(
+                active, 1.0, domain;
+                sdf = sdf, max_planes = max_planes, max_vertices = max_vertices,
+            )
+            vol_cur = cur_step.vol_mid
+            if n_rec_int > 0
+                prune_mask = zeros_device(backend, Int32, length(active.gen_x))
             end
         end
     end

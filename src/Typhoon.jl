@@ -37,7 +37,7 @@ export MortonLBVH, build_morton_lbvh, free_lbvh!
 export kokkos_clipper_available
 export DEFAULT_VORONOI_CHUNK_SIZE, build_voronoi_cells!, CompactVoronoiMesh, build_voronoi_compact, VoronoiCellCapacityError
 export FaceGraph, extract_face_graph, check_face_reciprocity, compute_csr_closure_residuals
-export compute_lloyd_velocity!, lloyd_relax_step!
+export compute_lloyd_velocity!, lloyd_relax_step!, compute_metric_lloyd_velocity!
 export PCGResult, PCGWorkspace, free_pcg_workspace!, solve_pcg!, solve_distributed_pcg!
 export AMGConfig, AMGLevelMatrix, AMGProlongation, AMGCoarseDirect, AMGLevel, AMGHierarchy
 export build_amg_level0_from_graph, compute_pairwise_aggregates, assemble_galerkin_coarse_matrix
@@ -81,7 +81,7 @@ export compute_perturbation_sensor!, cull_sliver_cells!, adapt_active_set!
 export morphological_close_mask!, close_internal_pinholes!
 export label_connected_components!, mark_wall_collar_cells!, mark_bridge_cells!
 export cull_dangling_cells!, cull_detached_debris!
-export harvest_recycle_donors!, recycle_and_insert_tier2!
+export harvest_recycle_donors!, recycle_and_insert_tier2!, split_interior_cells!
 export bind_mpi_gpu_device!, detect_cuda_aware_mpi, HaloCommBuffers, DistributedHaloMap, DistributedVoronoiMesh
 export exchange_packed_halos!, exchange_halo!, exchange_state_halo!, exchange_primitive_halo!, exchange_gradient_halo!, exchange_limiter_halo!
 export partition_generators_morton, build_distributed_voronoi
