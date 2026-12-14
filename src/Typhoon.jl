@@ -78,6 +78,10 @@ export active_collar_radius, morton_poisson_disk_filter, update_virtual_ambient_
 export bootstrap_active_collar, bootstrap_active_region
 export build_active_static_step, build_active_moving_step, commit_active_motion!
 export compute_perturbation_sensor!, cull_sliver_cells!, adapt_active_set!
+export morphological_close_mask!, close_internal_pinholes!
+export label_connected_components!, mark_wall_collar_cells!, mark_bridge_cells!
+export cull_dangling_cells!, cull_detached_debris!
+export harvest_recycle_donors!, recycle_and_insert_tier2!
 export bind_mpi_gpu_device!, detect_cuda_aware_mpi, HaloCommBuffers, DistributedHaloMap, DistributedVoronoiMesh
 export exchange_packed_halos!, exchange_halo!, exchange_state_halo!, exchange_primitive_halo!, exchange_gradient_halo!, exchange_limiter_halo!
 export partition_generators_morton, build_distributed_voronoi
