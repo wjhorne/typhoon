@@ -972,6 +972,7 @@ function build_voronoi_compact(
     )
 
     if clip_mode === :kokkos
+        fallback_spatial = spatial_index
         mesh = try
             build_voronoi_compact_kokkos(
                 backend,
@@ -988,7 +989,11 @@ function build_voronoi_compact(
             err isa VoronoiCellCapacityError || rethrow()
             can_raise_capacity = (err.status == 1 && Int(max_planes) < Int(MAX_CLIPPER_PLANES)) ||
                 (err.status == 2 && Int(max_vertices) < Int(MAX_CLIPPER_VERTICES))
-            can_raise_capacity || rethrow()
+            can_grid_fallback = (idx_mode === :lbvh) && (spatial_index === :auto) && (clipper_backend === :auto)
+            (can_raise_capacity || can_grid_fallback) || rethrow()
+            if !can_raise_capacity && can_grid_fallback
+                fallback_spatial = :grid
+            end
             nothing
         end
         if mesh === nothing
@@ -1000,7 +1005,7 @@ function build_voronoi_compact(
             end
             larger_planes = min(2 * Int(max_planes), Int(MAX_CLIPPER_PLANES))
             larger_vertices = min(2 * Int(max_vertices), Int(MAX_CLIPPER_VERTICES))
-            @info "Voronoi cell overflowed the Kokkos clipper capacity (max_planes=$max_planes, max_vertices=$max_vertices); rebuilding with the Julia clipper at max_planes=$larger_planes, max_vertices=$larger_vertices." maxlog = 20
+            @info "Voronoi cell overflowed the Kokkos clipper capacity (max_planes=$max_planes, max_vertices=$max_vertices); rebuilding with the Julia clipper (spatial_index=$fallback_spatial, max_planes=$larger_planes, max_vertices=$larger_vertices)." maxlog = 20
             return build_voronoi_compact(
                 backend, gen_x, gen_y, gen_z, domain;
                 n_build = n_build,
@@ -1015,7 +1020,7 @@ function build_voronoi_compact(
                 max_vertices = larger_vertices,
                 chunk_size = chunk_size,
                 extract_graph = extract_graph,
-                spatial_index = spatial_index,
+                spatial_index = fallback_spatial,
                 clipper_backend = :julia,
                 face_capacity_override = face_capacity_override,
             )

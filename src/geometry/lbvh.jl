@@ -448,12 +448,7 @@ function build_morton_lbvh(
         )
     end
 
-    xmin = Float64(minimum(px))
-    xmax = Float64(maximum(px))
-    ymin = Float64(minimum(py))
-    ymax = Float64(maximum(py))
-    zmin = Float64(minimum(pz))
-    zmax = Float64(maximum(pz))
+    xmin, xmax, ymin, ymax, zmin, zmax = reduce_bbox3d(backend, px, py, pz; n = n_points)
 
     if n_points == 1
         sorted_indices = allocate_device(backend, Int32, 1)

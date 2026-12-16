@@ -532,5 +532,68 @@ end
             @test res_imex.pcg_result.converged
             @test m6u_freestream_max_error(state_imex, eos, ref) < 1.0e-12
         end
+
+        @testset "Post-Adapt Cached Volume Reuse ($(nameof(typeof(backend))))" begin
+            dom = unbounded_domain()
+            s0 = SphereObstacleSDF(0.0, 0.0, 0.0, 0.25)
+            s1 = SphereObstacleSDF(0.015, -0.01, 0.005, 0.25)
+            cfg = ActiveSetConfig(
+                h0 = 0.14, growth_rate = 0.25, h_max = 0.5,
+                collar_layers = 2, guard_hops = 1,
+                eps_grow = 1.0e-3, eps_prune = 2.0e-4, lloyd_sweeps = 0,
+            )
+            active = bootstrap_active_collar(backend, s0, dom, cfg)
+            n0 = length(active)
+            state = EulerState(backend, n0)
+            gx0 = to_host(active.gen_x)
+            p_init = [gx0[i] > 0.0 ? ref.p_base * 1.12 : ref.p_base for i in 1:n0]
+            set_primitive_state!(
+                state, eos,
+                to_device(backend, fill(ref.rho_base, n0)),
+                to_device(backend, fill(ref.u_base, n0)),
+                to_device(backend, fill(ref.v_base, n0)),
+                to_device(backend, fill(ref.w_base, n0)),
+                to_device(backend, p_init),
+            )
+            step0 = build_active_static_step(active, 0.02, dom; sdf = s0)
+            state1, astats, step_post = adapt_active_set!(
+                active, state, eos, ref, dom, s0, cfg;
+                step = step0,
+                enable_prune = false,
+                return_step = true,
+            )
+            @test astats.n_spawned > Int32(0)
+            @test step_post !== nothing
+            @test length(step_post.vol_end) == length(active)
+
+            step_fresh = build_active_static_step(active, 0.02, dom; sdf = s0)
+            vol_diff = maximum(abs.(to_host(step_post.vol_end) .- to_host(step_fresh.vol_mid)))
+            vol_ref = maximum(abs.(to_host(step_fresh.vol_mid)))
+            @test vol_diff / max(vol_ref, 1.0e-30) < 1.0e-13
+
+            n1 = length(active)
+            vx = allocate_device(backend, Float64, n1); fill!(vx, 0.3)
+            vy = allocate_device(backend, Float64, n1); fill!(vy, -0.2)
+            vz = allocate_device(backend, Float64, n1); fill!(vz, 0.1)
+            step_cached = build_active_moving_step(
+                active, vx, vy, vz, 0.05, dom;
+                sdf_start = s0,
+                sdf_end = s1,
+                ambient_velocity = (0.3, -0.2, 0.1),
+                vol_start_cached = step_post.vol_end,
+                compute_topology_stats = false,
+            )
+            step_uncached = build_active_moving_step(
+                active, vx, vy, vz, 0.05, dom;
+                sdf_start = s0,
+                sdf_end = s1,
+                ambient_velocity = (0.3, -0.2, 0.1),
+                compute_topology_stats = false,
+            )
+            gcl_cached = compute_gcl_residuals(step_cached)
+            @test gcl_cached.max_rel < 1.0e-13
+            @test maximum(abs.(to_host(step_cached.vol_start) .- to_host(step_uncached.vol_start))) / max(vol_ref, 1.0e-30) < 1.0e-13
+            @test maximum(abs.(to_host(step_cached.face_swept_vol) .- to_host(step_uncached.face_swept_vol))) < 1.0e-12
+        end
     end
 end

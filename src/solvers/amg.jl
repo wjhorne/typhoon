@@ -1,5 +1,5 @@
 const AMG_REDUCE_BLOCK_SIZE = 256
-const AMG_REDUCE_MAX_BLOCKS = 256
+const AMG_REDUCE_MAX_BLOCKS = 64
 
 """
     AMGConfig
@@ -16,8 +16,9 @@ Fields:
 - `diag_drop_factor`: drop rows with `diag_excess >= diag_drop_factor * off_diag_sum` from coarse levels (default `10.0`)
 - `cheb_lower_ratio`: lower spectral bound fraction for degree-2 Chebyshev smoother (default `0.25`)
 - `jacobi_omega`: relaxation weight when `smoother == :jacobi` (default `0.75`)
-- `coarse_direct_threshold`: coarsest DOF threshold solved directly via dense Cholesky (default `256`)
-- `agglomerate_threshold`: distributed global DOF threshold agglomerated onto local CPU hierarchies via `MPI.Allgatherv` (default `2048`)
+- `coarse_direct_threshold`: coarsest DOF threshold solved directly via dense Cholesky (default `128`)
+- `cpu_coarse_threshold`: GPU-to-CPU coarse tail handoff threshold (default `4096`)
+- `agglomerate_threshold`: distributed global DOF threshold agglomerated onto local CPU hierarchies via `MPI.Allgatherv` (default `512`)
 - `max_levels`: maximum number of multigrid levels (default `12`)
 """
 struct AMGConfig
@@ -44,9 +45,9 @@ function AMGConfig(;
     diag_drop_factor::Real = 10.0,
     cheb_lower_ratio::Real = 0.25,
     jacobi_omega::Real = 0.75,
-    coarse_direct_threshold::Integer = 512,
-    cpu_coarse_threshold::Integer = 8192,
-    agglomerate_threshold::Integer = 4096,
+    coarse_direct_threshold::Integer = 128,
+    cpu_coarse_threshold::Integer = 4096,
+    agglomerate_threshold::Integer = 512,
     max_levels::Integer = 12,
 )
     cycle in (:kcycle, :vcycle) ||
@@ -134,12 +135,12 @@ end
 Host dense Cholesky (or regularized fallback) direct solver for the coarsest
 AMG level (`n <= coarse_direct_threshold`).
 """
-struct AMGCoarseDirect
+struct AMGCoarseDirect{F}
     n::Int32
     n_active::Int32
     zero_mean::Bool
     active_mask::Vector{Bool}
-    factor::Any
+    factor::F
     rhs_buf::Vector{Float64}
     sol_buf::Vector{Float64}
 end
@@ -173,9 +174,9 @@ end
 Replicated CPU `AMGHierarchy` invoked via `MPI.Allgatherv!` when the global
 coarse DOF count falls below `AMGConfig.agglomerate_threshold`.
 """
-struct AMGAgglomeratedTail
-    local_amg::Any
-    comm::Any
+struct AMGAgglomeratedTail{H, C}
+    local_amg::H
+    comm::C
     rank_offset::Int32
     n_local::Int32
     global_n::Int32
@@ -188,36 +189,53 @@ struct AMGAgglomeratedTail
 end
 
 """
-    AMGCpuTail
+    AMGCpuTail{H}
 
 Host CPU `AMGHierarchy` tail used by single-GPU hierarchies once coarse DOFs
 drop below `AMGConfig.cpu_coarse_threshold`, eliminating CUDA kernel-launch
 and synchronization overhead on tiny coarse levels.
 """
-struct AMGCpuTail
-    local_amg::Any
+struct AMGCpuTail{H}
+    local_amg::H
     n::Int32
+    kcycle_entry::Bool
     rhs_host::Vector{Float64}
     sol_host::Vector{Float64}
 end
 
 """
-    AMGHierarchy{VI, VF}
+    AMGHierarchy{VI, VF, HM, CD, CT, AT, C}
 
 Multi-level pure-Julia GPU Aggregation AMG preconditioner supporting single-GPU
 and Julia-side `MPI.jl` distributed execution for both strictly SPD (IMEX
 Helmholtz, unbounded GCL) and singular zero-mean (enclosed GCL) operators.
 """
-struct AMGHierarchy{VI <: AbstractVector{Int32}, VF <: AbstractVector{Float64}}
+struct AMGHierarchy{
+    VI <: AbstractVector{Int32},
+    VF <: AbstractVector{Float64},
+    HM,
+    CD,
+    CT,
+    AT,
+    C,
+}
     config::AMGConfig
     zero_mean::Bool
-    comm::Any
-    levels::Vector{AMGLevel{VI, VF, Any}}
-    coarse_direct::Union{Nothing, AMGCoarseDirect}
-    cpu_tail::Union{Nothing, AMGCpuTail}
-    agglomerated_tail::Union{Nothing, AMGAgglomeratedTail}
+    comm::C
+    levels::Vector{AMGLevel{VI, VF, HM}}
+    coarse_direct::CD
+    cpu_tail::CT
+    agglomerated_tail::AT
     red_dev::VF
     red_host::Vector{Float64}
+    level_parity_offset::Int32
+end
+
+@inline function amg_is_degenerate_single_level(amg::AMGHierarchy)
+    return length(amg.levels) <= 1 &&
+           amg.coarse_direct === nothing &&
+           amg.cpu_tail === nothing &&
+           amg.agglomerated_tail === nothing
 end
 
 """
@@ -240,15 +258,15 @@ function free_amg_hierarchy!(amg::AMGHierarchy)
             free_device_array!(lvl.prolong.agg_ptr)
             free_device_array!(lvl.prolong.agg_members)
         end
-        free_device_array!(lvl.r_buf)
-        free_device_array!(lvl.tmp_buf)
-        free_device_array!(lvl.x_buf)
-        free_device_array!(lvl.b_buf)
-        free_device_array!(lvl.c1_buf)
-        free_device_array!(lvl.v1_buf)
-        free_device_array!(lvl.c2_buf)
-        free_device_array!(lvl.v2_buf)
-        free_device_array!(lvl.t_buf)
+        length(lvl.r_buf) > 0 && free_device_array!(lvl.r_buf)
+        length(lvl.tmp_buf) > 0 && free_device_array!(lvl.tmp_buf)
+        length(lvl.x_buf) > 0 && free_device_array!(lvl.x_buf)
+        length(lvl.b_buf) > 0 && free_device_array!(lvl.b_buf)
+        length(lvl.c1_buf) > 0 && free_device_array!(lvl.c1_buf)
+        length(lvl.v1_buf) > 0 && free_device_array!(lvl.v1_buf)
+        length(lvl.c2_buf) > 0 && free_device_array!(lvl.c2_buf)
+        length(lvl.v2_buf) > 0 && free_device_array!(lvl.v2_buf)
+        length(lvl.t_buf) > 0 && free_device_array!(lvl.t_buf)
     end
     free_device_array!(amg.red_dev)
     return nothing
@@ -317,7 +335,7 @@ end
                 end
             end
         end
-        row_counts[c] = cnt
+        row_counts[c] = Int64(cnt)
     end
 end
 
@@ -391,15 +409,96 @@ function build_amg_level0_from_graph(
     backend = KernelAbstractions.get_backend(diag)
     no = Int(n_owned)
     nt = max(Int(n_total), no)
+    w1, w2 = amg_chebyshev_weights(2.0, config.cheb_lower_ratio)
+
+    if backend isa CPU
+        row_ptr = Vector{Int32}(undef, no + 1)
+        diag_out = zeros(Float64, max(nt, 1))
+        diag_excess = Vector{Float64}(undef, max(no, 1))
+        inv_diag = Vector{Float64}(undef, max(no, 1))
+        row_ptr[1] = Int32(1)
+        cfo = graph.cell_face_offsets
+        cfi = graph.cell_face_ids
+        cfs = graph.cell_face_sign
+        fown = graph.face_owner
+        fnbr = graph.face_neighbor
+        ftag = graph.face_tag
+        nnz_off = 0
+        @inbounds for c in 1:no
+            s = Int(cfo[c])
+            e = Int(cfo[c + 1]) - 1
+            cnt = 0
+            for idx in s:e
+                f = Int(cfi[idx])
+                tag = ftag[f]
+                if (tag == FACE_INTERIOR || tag == FACE_PERIODIC) && face_weight[f] > 0.0
+                    nbr = cfs[idx] > Int8(0) ? Int(fnbr[f]) : Int(fown[f])
+                    if nbr > 0 && nbr != c
+                        cnt += 1
+                    end
+                end
+            end
+            nnz_off += cnt
+            row_ptr[c + 1] = Int32(nnz_off + 1)
+        end
+        col_idx = Vector{Int32}(undef, max(nnz_off, 1))
+        edge_weight = Vector{Float64}(undef, max(nnz_off, 1))
+        if nnz_off == 0
+            col_idx[1] = Int32(1)
+            edge_weight[1] = 0.0
+        end
+        @inbounds for c in 1:no
+            s = Int(cfo[c])
+            e = Int(cfo[c + 1]) - 1
+            pos = Int(row_ptr[c])
+            off_sum = 0.0
+            for idx in s:e
+                f = Int(cfi[idx])
+                tag = ftag[f]
+                w = face_weight[f]
+                if (tag == FACE_INTERIOR || tag == FACE_PERIODIC) && w > 0.0
+                    nbr = cfs[idx] > Int8(0) ? Int(fnbr[f]) : Int(fown[f])
+                    if nbr > 0 && nbr != c
+                        col_idx[pos] = Int32(nbr)
+                        edge_weight[pos] = w
+                        pos += 1
+                        off_sum += w
+                    end
+                end
+            end
+            dc = diag[c]
+            diag_out[c] = dc
+            diag_excess[c] = max(0.0, dc - off_sum)
+            inv_diag[c] = dc > 0.0 ? (1.0 / dc) : 0.0
+        end
+        if no == 0
+            diag_excess[1] = 0.0
+            inv_diag[1] = 0.0
+        end
+        return AMGLevelMatrix{Vector{Int32}, Vector{Float64}}(
+            Int32(no),
+            Int32(nt),
+            Int32(nnz_off),
+            row_ptr,
+            col_idx,
+            edge_weight,
+            diag_out,
+            diag_excess,
+            inv_diag,
+            w1,
+            w2,
+        )
+    end
+
     row_ptr = allocate_device(backend, Int32, no + 1)
-    diag_out = zeros_device(backend, Float64, max(nt, 1))
-    diag_excess = zeros_device(backend, Float64, max(no, 1))
-    inv_diag = zeros_device(backend, Float64, max(no, 1))
+    diag_out = nt > no ? zeros_device(backend, Float64, max(nt, 1)) : allocate_device(backend, Float64, max(nt, 1))
+    diag_excess = no > 0 ? allocate_device(backend, Float64, no) : zeros_device(backend, Float64, 1)
+    inv_diag = no > 0 ? allocate_device(backend, Float64, no) : zeros_device(backend, Float64, 1)
 
     nnz_off = 0
     if no > 0
-        row_counts = allocate_device(backend, Int32, no)
-        amg_count_level0_offdiag_kernel!(backend)(
+        row_counts = allocate_device(backend, Int64, no)
+        amg_count_level0_offdiag_kernel!(backend, 256)(
             row_counts,
             graph.cell_face_offsets,
             graph.cell_face_ids,
@@ -410,9 +509,9 @@ function build_amg_level0_from_graph(
             face_weight;
             ndrange = no,
         )
-        row_ends = cumsum(Int64.(row_counts))
+        row_ends = cumsum(row_counts)
         nnz_off = device_last_int(row_ends)
-        amg_build_row_ptr_from_ends_kernel!(backend)(row_ptr, row_ends; ndrange = no)
+        amg_build_row_ptr_from_ends_kernel!(backend, 256)(row_ptr, row_ends; ndrange = no)
         free_device_array!(row_counts)
         free_device_array!(row_ends)
     else
@@ -420,10 +519,10 @@ function build_amg_level0_from_graph(
     end
 
     col_idx = allocate_device(backend, Int32, max(nnz_off, 1))
-    edge_weight = zeros_device(backend, Float64, max(nnz_off, 1))
+    edge_weight = nnz_off > 0 ? allocate_device(backend, Float64, nnz_off) : zeros_device(backend, Float64, 1)
 
     if no > 0
-        amg_fill_level0_csr_kernel!(backend)(
+        amg_fill_level0_csr_kernel!(backend, 256)(
             col_idx,
             edge_weight,
             diag_out,
@@ -442,7 +541,6 @@ function build_amg_level0_from_graph(
         )
     end
 
-    w1, w2 = amg_chebyshev_weights(2.0, config.cheb_lower_ratio)
     return AMGLevelMatrix{typeof(row_ptr), typeof(edge_weight)}(
         Int32(no),
         Int32(nt),
@@ -528,6 +626,269 @@ end
     end
 end
 
+function amg_spmv_cuda_kernel!(y, x, row_ptr, col_idx, edge_weight, diag, no::Int32)
+    c = Int32((CUDA.blockIdx().x - Int32(1)) * CUDA.blockDim().x + CUDA.threadIdx().x)
+    if c <= no
+        @inbounds begin
+            acc = diag[c] * x[c]
+            s = row_ptr[c]
+            e = row_ptr[c + Int32(1)] - Int32(1)
+            for k in s:e
+                acc -= edge_weight[k] * x[col_idx[k]]
+            end
+            y[c] = acc
+        end
+    end
+    return nothing
+end
+
+function amg_scale_inv_diag_cuda_kernel!(x, b, inv_diag, omega::Float64, no::Int32)
+    c = Int32((CUDA.blockIdx().x - Int32(1)) * CUDA.blockDim().x + CUDA.threadIdx().x)
+    if c <= no
+        @inbounds x[c] = omega * inv_diag[c] * b[c]
+    end
+    return nothing
+end
+
+function amg_damped_jacobi_step_cuda_kernel!(
+    x_out,
+    x_in,
+    b,
+    row_ptr,
+    col_idx,
+    edge_weight,
+    diag,
+    inv_diag,
+    omega::Float64,
+    no::Int32,
+)
+    c = Int32((CUDA.blockIdx().x - Int32(1)) * CUDA.blockDim().x + CUDA.threadIdx().x)
+    if c <= no
+        @inbounds begin
+            xc = x_in[c]
+            acc = diag[c] * xc
+            s = row_ptr[c]
+            e = row_ptr[c + Int32(1)] - Int32(1)
+            for k in s:e
+                acc -= edge_weight[k] * x_in[col_idx[k]]
+            end
+            x_out[c] = xc + omega * inv_diag[c] * (b[c] - acc)
+        end
+    end
+    return nothing
+end
+
+function amg_residual_restrict_cuda_kernel!(
+    b_coarse,
+    b_fine,
+    x_fine,
+    row_ptr,
+    col_idx,
+    edge_weight,
+    diag,
+    agg_ptr,
+    agg_members,
+    nc::Int32,
+)
+    I = Int32((CUDA.blockIdx().x - Int32(1)) * CUDA.blockDim().x + CUDA.threadIdx().x)
+    if I <= nc
+        @inbounds begin
+            sa = agg_ptr[I]
+            ea = agg_ptr[I + Int32(1)] - Int32(1)
+            r_sum = 0.0
+            for m in sa:ea
+                c = agg_members[m]
+                acc = diag[c] * x_fine[c]
+                sr = row_ptr[c]
+                er = row_ptr[c + Int32(1)] - Int32(1)
+                for k in sr:er
+                    acc -= edge_weight[k] * x_fine[col_idx[k]]
+                end
+                r_sum += b_fine[c] - acc
+            end
+            b_coarse[I] = r_sum
+        end
+    end
+    return nothing
+end
+
+function amg_prolongate_add_cuda_kernel!(x_fine, e_coarse, agg_id, no::Int32)
+    i = Int32((CUDA.blockIdx().x - Int32(1)) * CUDA.blockDim().x + CUDA.threadIdx().x)
+    if i <= no
+        @inbounds begin
+            I = agg_id[i]
+            if I > Int32(0)
+                x_fine[i] += e_coarse[I]
+            end
+        end
+    end
+    return nothing
+end
+
+function amg_axpby_cuda_kernel!(y, a, alpha::Float64, b, beta::Float64, no::Int32)
+    i = Int32((CUDA.blockIdx().x - Int32(1)) * CUDA.blockDim().x + CUDA.threadIdx().x)
+    if i <= no
+        @inbounds if beta == 0.0
+            y[i] = alpha * a[i]
+        else
+            y[i] = alpha * a[i] + beta * b[i]
+        end
+    end
+    return nothing
+end
+
+function amg_spmv_reduce5_cuda_kernel!(
+    v1,
+    red_out,
+    c1,
+    b,
+    row_ptr,
+    col_idx,
+    edge_weight,
+    diag,
+    n::Int32,
+    n_groups::Int32,
+)
+    tid = Int32(CUDA.threadIdx().x)
+    bid = Int32(CUDA.blockIdx().x)
+    s1 = CUDA.CuStaticSharedArray(Float64, AMG_REDUCE_BLOCK_SIZE)
+    s2 = CUDA.CuStaticSharedArray(Float64, AMG_REDUCE_BLOCK_SIZE)
+    s3 = CUDA.CuStaticSharedArray(Float64, AMG_REDUCE_BLOCK_SIZE)
+    s4 = CUDA.CuStaticSharedArray(Float64, AMG_REDUCE_BLOCK_SIZE)
+    s5 = CUDA.CuStaticSharedArray(Float64, AMG_REDUCE_BLOCK_SIZE)
+
+    l1 = 0.0
+    l2 = 0.0
+    l3 = 0.0
+    l4 = 0.0
+    l5 = 0.0
+    stride = n_groups * Int32(AMG_REDUCE_BLOCK_SIZE)
+    idx = (bid - Int32(1)) * Int32(AMG_REDUCE_BLOCK_SIZE) + tid
+    @inbounds while idx <= n
+        c1i = c1[idx]
+        acc = diag[idx] * c1i
+        s = row_ptr[idx]
+        e = row_ptr[idx + Int32(1)] - Int32(1)
+        for k in s:e
+            acc -= edge_weight[k] * c1[col_idx[k]]
+        end
+        v1[idx] = acc
+        bi = b[idx]
+        l1 += c1i * acc
+        l2 += c1i * bi
+        l3 += bi * bi
+        l4 += bi * acc
+        l5 += acc * acc
+        idx += stride
+    end
+
+    @inbounds begin
+        s1[tid] = l1
+        s2[tid] = l2
+        s3[tid] = l3
+        s4[tid] = l4
+        s5[tid] = l5
+    end
+    CUDA.sync_threads()
+
+    off = Int32(AMG_REDUCE_BLOCK_SIZE ÷ 2)
+    while off >= Int32(1)
+        if tid <= off
+            @inbounds begin
+                s1[tid] += s1[tid + off]
+                s2[tid] += s2[tid + off]
+                s3[tid] += s3[tid + off]
+                s4[tid] += s4[tid + off]
+                s5[tid] += s5[tid + off]
+            end
+        end
+        CUDA.sync_threads()
+        off >>= 1
+    end
+
+    if tid == Int32(1)
+        base = (bid - Int32(1)) * Int32(5)
+        @inbounds begin
+            red_out[base + Int32(1)] = s1[1]
+            red_out[base + Int32(2)] = s2[1]
+            red_out[base + Int32(3)] = s3[1]
+            red_out[base + Int32(4)] = s4[1]
+            red_out[base + Int32(5)] = s5[1]
+        end
+    end
+    return nothing
+end
+
+function amg_spmv_reduce3_cuda_kernel!(
+    v2,
+    red_out,
+    c2,
+    v1,
+    t,
+    row_ptr,
+    col_idx,
+    edge_weight,
+    diag,
+    n::Int32,
+    n_groups::Int32,
+)
+    tid = Int32(CUDA.threadIdx().x)
+    bid = Int32(CUDA.blockIdx().x)
+    s1 = CUDA.CuStaticSharedArray(Float64, AMG_REDUCE_BLOCK_SIZE)
+    s2 = CUDA.CuStaticSharedArray(Float64, AMG_REDUCE_BLOCK_SIZE)
+    s3 = CUDA.CuStaticSharedArray(Float64, AMG_REDUCE_BLOCK_SIZE)
+
+    l1 = 0.0
+    l2 = 0.0
+    l3 = 0.0
+    stride = n_groups * Int32(AMG_REDUCE_BLOCK_SIZE)
+    idx = (bid - Int32(1)) * Int32(AMG_REDUCE_BLOCK_SIZE) + tid
+    @inbounds while idx <= n
+        c2i = c2[idx]
+        acc = diag[idx] * c2i
+        s = row_ptr[idx]
+        e = row_ptr[idx + Int32(1)] - Int32(1)
+        for k in s:e
+            acc -= edge_weight[k] * c2[col_idx[k]]
+        end
+        v2[idx] = acc
+        l1 += c2i * v1[idx]
+        l2 += c2i * acc
+        l3 += c2i * t[idx]
+        idx += stride
+    end
+
+    @inbounds begin
+        s1[tid] = l1
+        s2[tid] = l2
+        s3[tid] = l3
+    end
+    CUDA.sync_threads()
+
+    off = Int32(AMG_REDUCE_BLOCK_SIZE ÷ 2)
+    while off >= Int32(1)
+        if tid <= off
+            @inbounds begin
+                s1[tid] += s1[tid + off]
+                s2[tid] += s2[tid + off]
+                s3[tid] += s3[tid + off]
+            end
+        end
+        CUDA.sync_threads()
+        off >>= 1
+    end
+
+    if tid == Int32(1)
+        base = (bid - Int32(1)) * Int32(3)
+        @inbounds begin
+            red_out[base + Int32(1)] = s1[1]
+            red_out[base + Int32(2)] = s2[1]
+            red_out[base + Int32(3)] = s3[1]
+        end
+    end
+    return nothing
+end
+
 """
     apply_amg_matrix!(y, x, mat::AMGLevelMatrix; halo=nothing)
 
@@ -561,8 +922,19 @@ function apply_amg_matrix!(
             y[c] = acc
         end
         return y
+    elseif backend isa CUDABackend
+        CUDA.@cuda threads = 256 blocks = cld(no, 256) amg_spmv_cuda_kernel!(
+            y,
+            x,
+            mat.row_ptr,
+            mat.col_idx,
+            mat.edge_weight,
+            mat.diag,
+            Int32(no),
+        )
+        return y
     end
-    amg_spmv_kernel!(backend)(
+    amg_spmv_kernel!(backend, 256)(
         y,
         x,
         mat.row_ptr,
@@ -944,18 +1316,314 @@ Run deterministic on-device GPU-parallel heavy-edge pairwise matching
 `1:mat.n_owned`, returning compact 1-based aggregate IDs (`0` for strongly
 diagonally dominant dropped rows) and the owned aggregate count.
 """
+function compute_pairwise_aggregates_cpu(mat::AMGLevelMatrix, config::AMGConfig)
+    no = Int(mat.n_owned)
+    if no == 0
+        return (Vector{Int32}(undef, 0), 0)
+    end
+    rp = mat.row_ptr
+    ci = mat.col_idx
+    ew = mat.edge_weight
+    dg = mat.diag
+    exv = mat.diag_excess
+    n_owned32 = mat.n_owned
+    drop_fac = config.diag_drop_factor
+    theta = config.strength_theta
+    mrounds = Int(config.matching_rounds)
+    apasses = Int(config.aggr_passes)
+
+    partner = Vector{Int32}(undef, no)
+    proposal = Vector{Int32}(undef, no)
+    row_wmax = Vector{Float64}(undef, no)
+
+    @inbounds for i in 1:no
+        dc = dg[i]
+        ex = exv[i]
+        off_sum = max(0.0, dc - ex)
+        if dc <= 0.0 || off_sum <= 0.0 || ex >= drop_fac * off_sum
+            partner[i] = Int32(-1)
+            row_wmax[i] = 0.0
+        else
+            partner[i] = Int32(0)
+            s = Int(rp[i])
+            e = Int(rp[i + 1]) - 1
+            wmax = 0.0
+            for k in s:e
+                j = ci[k]
+                if j <= n_owned32
+                    w = ew[k]
+                    if w > wmax
+                        wmax = w
+                    end
+                end
+            end
+            row_wmax[i] = wmax
+        end
+    end
+
+    for _ in 1:mrounds
+        @inbounds for i in 1:no
+            if partner[i] != Int32(0)
+                proposal[i] = Int32(0)
+                continue
+            end
+            s = Int(rp[i])
+            e = Int(rp[i + 1]) - 1
+            w_thresh = theta * row_wmax[i]
+            best_j = Int32(0)
+            best_w = -1.0
+            best_h = UInt32(0)
+            i32 = Int32(i)
+            for k in s:e
+                j = ci[k]
+                if j <= n_owned32 && j != i32 && partner[j] == Int32(0)
+                    w = ew[k]
+                    if w >= w_thresh
+                        h = amg_edge_hash(i32, j)
+                        if best_j == Int32(0) || amg_is_better_edge(w, h, best_w, best_h)
+                            best_j = j
+                            best_w = w
+                            best_h = h
+                        end
+                    end
+                end
+            end
+            proposal[i] = best_j
+        end
+        @inbounds for i in 1:no
+            if partner[i] == Int32(0)
+                j = proposal[i]
+                if j > Int32(0) && proposal[j] == Int32(i)
+                    partner[i] = j
+                end
+            end
+        end
+    end
+
+    pair_rep = Vector{Int32}(undef, no)
+    @inbounds for i in 1:no
+        p = partner[i]
+        i32 = Int32(i)
+        if p < Int32(0)
+            pair_rep[i] = Int32(0)
+        elseif p == Int32(0)
+            pair_rep[i] = i32
+        else
+            pair_rep[i] = i32 < p ? i32 : p
+        end
+    end
+
+    quad_partner = zeros(Int32, no)
+    oct_partner = zeros(Int32, no)
+    cur_rep = pair_rep
+
+    if apasses >= 2
+        for _ in 1:mrounds
+            @inbounds for i in 1:no
+                i32 = Int32(i)
+                if pair_rep[i] != i32 || quad_partner[i] != Int32(0)
+                    proposal[i] = Int32(0)
+                    continue
+                end
+                m2 = partner[i]
+                wmax_pair = m2 > Int32(0) ? max(row_wmax[i], row_wmax[m2]) : row_wmax[i]
+                w_thresh = theta * wmax_pair
+                best_r = Int32(0)
+                best_w = -1.0
+                best_h = UInt32(0)
+                for member_slot in 1:2
+                    v = member_slot == 1 ? i32 : m2
+                    v <= Int32(0) && continue
+                    s = Int(rp[v])
+                    e = Int(rp[v + 1]) - 1
+                    for k in s:e
+                        nbr = ci[k]
+                        if nbr <= n_owned32
+                            rn = pair_rep[nbr]
+                            if rn > Int32(0) && rn != i32 && quad_partner[rn] == Int32(0)
+                                w = ew[k]
+                                if w >= w_thresh
+                                    h = amg_edge_hash(i32, rn)
+                                    if best_r == Int32(0) || amg_is_better_edge(w, h, best_w, best_h)
+                                        best_r = rn
+                                        best_w = w
+                                        best_h = h
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                proposal[i] = best_r
+            end
+            @inbounds for i in 1:no
+                i32 = Int32(i)
+                if pair_rep[i] == i32 && quad_partner[i] == Int32(0)
+                    r2 = proposal[i]
+                    if r2 > Int32(0) && proposal[r2] == i32
+                        quad_partner[i] = r2
+                    end
+                end
+            end
+        end
+        quad_rep = Vector{Int32}(undef, no)
+        @inbounds for i in 1:no
+            r = pair_rep[i]
+            if r == Int32(0)
+                quad_rep[i] = Int32(0)
+            else
+                qp = quad_partner[r]
+                quad_rep[i] = qp == Int32(0) ? r : (r < qp ? r : qp)
+            end
+        end
+        cur_rep = quad_rep
+
+        if apasses >= 3
+            for _ in 1:mrounds
+                @inbounds for i in 1:no
+                    i32 = Int32(i)
+                    if quad_rep[i] != i32 || oct_partner[i] != Int32(0)
+                        proposal[i] = Int32(0)
+                        continue
+                    end
+                    m1 = i32
+                    m2 = partner[m1]
+                    m3 = quad_partner[m1]
+                    m4 = m3 > Int32(0) ? partner[m3] : Int32(0)
+                    wmax_q = row_wmax[m1]
+                    m2 > Int32(0) && (wmax_q = max(wmax_q, row_wmax[m2]))
+                    m3 > Int32(0) && (wmax_q = max(wmax_q, row_wmax[m3]))
+                    m4 > Int32(0) && (wmax_q = max(wmax_q, row_wmax[m4]))
+                    w_thresh = theta * wmax_q
+                    best_q = Int32(0)
+                    best_w = -1.0
+                    best_h = UInt32(0)
+                    for member_slot in 1:4
+                        v = member_slot == 1 ? m1 : (member_slot == 2 ? m2 : (member_slot == 3 ? m3 : m4))
+                        v <= Int32(0) && continue
+                        s = Int(rp[v])
+                        e = Int(rp[v + 1]) - 1
+                        for k in s:e
+                            nbr = ci[k]
+                            if nbr <= n_owned32
+                                qn = quad_rep[nbr]
+                                if qn > Int32(0) && qn != i32 && oct_partner[qn] == Int32(0)
+                                    w = ew[k]
+                                    if w >= w_thresh
+                                        h = amg_edge_hash(i32, qn)
+                                        if best_q == Int32(0) || amg_is_better_edge(w, h, best_w, best_h)
+                                            best_q = qn
+                                            best_w = w
+                                            best_h = h
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    proposal[i] = best_q
+                end
+                @inbounds for i in 1:no
+                    i32 = Int32(i)
+                    if quad_rep[i] == i32 && oct_partner[i] == Int32(0)
+                        q2 = proposal[i]
+                        if q2 > Int32(0) && proposal[q2] == i32
+                            oct_partner[i] = q2
+                        end
+                    end
+                end
+            end
+            oct_rep = Vector{Int32}(undef, no)
+            @inbounds for i in 1:no
+                q = quad_rep[i]
+                if q == Int32(0)
+                    oct_rep[i] = Int32(0)
+                else
+                    op = oct_partner[q]
+                    oct_rep[i] = op == Int32(0) ? q : (q < op ? q : op)
+                end
+            end
+            cur_rep = oct_rep
+        end
+    end
+
+    is_singleton = Vector{Int8}(undef, no)
+    @inbounds for i in 1:no
+        p = partner[i]
+        if p != Int32(0)
+            is_singleton[i] = Int8(0)
+        elseif apasses >= 2 && quad_partner[i] != Int32(0)
+            is_singleton[i] = Int8(0)
+        elseif apasses >= 3 && oct_partner[i] != Int32(0)
+            is_singleton[i] = Int8(0)
+        else
+            is_singleton[i] = Int8(1)
+        end
+    end
+
+    final_rep = Vector{Int32}(undef, no)
+    @inbounds for i in 1:no
+        r = cur_rep[i]
+        if r == Int32(0) || is_singleton[i] == Int8(0)
+            final_rep[i] = r
+            continue
+        end
+        s = Int(rp[i])
+        e = Int(rp[i + 1]) - 1
+        best_r = r
+        best_w = -1.0
+        best_h = UInt32(0)
+        i32 = Int32(i)
+        for k in s:e
+            j = ci[k]
+            if j <= n_owned32 && j != i32
+                rj = cur_rep[j]
+                if rj > Int32(0) && is_singleton[j] == Int8(0)
+                    w = ew[k]
+                    h = amg_edge_hash(i32, rj)
+                    if best_w < 0.0 || amg_is_better_edge(w, h, best_w, best_h)
+                        best_r = rj
+                        best_w = w
+                        best_h = h
+                    end
+                end
+            end
+        end
+        final_rep[i] = best_r
+    end
+
+    root_ids = Vector{Int32}(undef, no)
+    n_coarse_owned = Int32(0)
+    @inbounds for i in 1:no
+        if final_rep[i] == Int32(i)
+            n_coarse_owned += Int32(1)
+        end
+        root_ids[i] = n_coarse_owned
+    end
+
+    agg_id_owned = Vector{Int32}(undef, no)
+    @inbounds for i in 1:no
+        r = final_rep[i]
+        agg_id_owned[i] = r > Int32(0) ? root_ids[r] : Int32(0)
+    end
+    return (agg_id_owned, Int(n_coarse_owned))
+end
+
 function compute_pairwise_aggregates(mat::AMGLevelMatrix, config::AMGConfig)
     backend = KernelAbstractions.get_backend(mat.row_ptr)
     no = Int(mat.n_owned)
     if no == 0
         return (allocate_device(backend, Int32, 0), 0)
     end
+    if backend isa CPU
+        return compute_pairwise_aggregates_cpu(mat, config)
+    end
 
-    partner = zeros_device(backend, Int32, no)
-    proposal = zeros_device(backend, Int32, no)
-    row_wmax = zeros_device(backend, Float64, no)
+    partner = allocate_device(backend, Int32, no)
+    proposal = allocate_device(backend, Int32, no)
+    row_wmax = allocate_device(backend, Float64, no)
 
-    amg_init_matching_kernel!(backend)(
+    amg_init_matching_kernel!(backend, 256)(
         partner,
         row_wmax,
         mat.row_ptr,
@@ -969,7 +1637,7 @@ function compute_pairwise_aggregates(mat::AMGLevelMatrix, config::AMGConfig)
     )
 
     for _ in Int32(1):config.matching_rounds
-        amg_propose_vertex_match_kernel!(backend)(
+        amg_propose_vertex_match_kernel!(backend, 256)(
             proposal,
             partner,
             row_wmax,
@@ -980,11 +1648,11 @@ function compute_pairwise_aggregates(mat::AMGLevelMatrix, config::AMGConfig)
             config.strength_theta;
             ndrange = no,
         )
-        amg_accept_vertex_match_kernel!(backend)(partner, proposal; ndrange = no)
+        amg_accept_vertex_match_kernel!(backend, 256)(partner, proposal; ndrange = no)
     end
 
     pair_rep = allocate_device(backend, Int32, no)
-    amg_build_pair_rep_kernel!(backend)(pair_rep, partner; ndrange = no)
+    amg_build_pair_rep_kernel!(backend, 256)(pair_rep, partner; ndrange = no)
 
     quad_partner = zeros_device(backend, Int32, no)
     oct_partner = zeros_device(backend, Int32, no)
@@ -992,7 +1660,7 @@ function compute_pairwise_aggregates(mat::AMGLevelMatrix, config::AMGConfig)
 
     if config.aggr_passes >= Int32(2)
         for _ in Int32(1):config.matching_rounds
-            amg_propose_pair_match_kernel!(backend)(
+            amg_propose_pair_match_kernel!(backend, 256)(
                 proposal,
                 quad_partner,
                 pair_rep,
@@ -1005,16 +1673,16 @@ function compute_pairwise_aggregates(mat::AMGLevelMatrix, config::AMGConfig)
                 config.strength_theta;
                 ndrange = no,
             )
-            amg_accept_pair_match_kernel!(backend)(quad_partner, pair_rep, proposal; ndrange = no)
+            amg_accept_pair_match_kernel!(backend, 256)(quad_partner, pair_rep, proposal; ndrange = no)
         end
         quad_rep = allocate_device(backend, Int32, no)
-        amg_build_quad_rep_kernel!(backend)(quad_rep, pair_rep, quad_partner; ndrange = no)
+        amg_build_quad_rep_kernel!(backend, 256)(quad_rep, pair_rep, quad_partner; ndrange = no)
         free_device_array!(pair_rep)
         cur_rep = quad_rep
 
         if config.aggr_passes >= Int32(3)
             for _ in Int32(1):config.matching_rounds
-                amg_propose_quad_match_kernel!(backend)(
+                amg_propose_quad_match_kernel!(backend, 256)(
                     proposal,
                     oct_partner,
                     quad_rep,
@@ -1028,17 +1696,17 @@ function compute_pairwise_aggregates(mat::AMGLevelMatrix, config::AMGConfig)
                     config.strength_theta;
                     ndrange = no,
                 )
-                amg_accept_quad_match_kernel!(backend)(oct_partner, quad_rep, proposal; ndrange = no)
+                amg_accept_quad_match_kernel!(backend, 256)(oct_partner, quad_rep, proposal; ndrange = no)
             end
             oct_rep = allocate_device(backend, Int32, no)
-            amg_build_oct_rep_kernel!(backend)(oct_rep, quad_rep, oct_partner; ndrange = no)
+            amg_build_oct_rep_kernel!(backend, 256)(oct_rep, quad_rep, oct_partner; ndrange = no)
             free_device_array!(quad_rep)
             cur_rep = oct_rep
         end
     end
 
     is_singleton = allocate_device(backend, Int8, no)
-    amg_mark_singletons_kernel!(backend)(
+    amg_mark_singletons_kernel!(backend, 256)(
         is_singleton,
         partner,
         quad_partner,
@@ -1047,7 +1715,7 @@ function compute_pairwise_aggregates(mat::AMGLevelMatrix, config::AMGConfig)
         ndrange = no,
     )
     final_rep = allocate_device(backend, Int32, no)
-    amg_absorb_singletons_kernel!(backend)(
+    amg_absorb_singletons_kernel!(backend, 256)(
         final_rep,
         cur_rep,
         is_singleton,
@@ -1067,12 +1735,12 @@ function compute_pairwise_aggregates(mat::AMGLevelMatrix, config::AMGConfig)
     free_device_array!(is_singleton)
 
     is_root = allocate_device(backend, Int32, no)
-    amg_mark_roots_kernel!(backend)(is_root, final_rep; ndrange = no)
+    amg_mark_roots_kernel!(backend, 256)(is_root, final_rep; ndrange = no)
     root_ids = cumsum(is_root)
     n_coarse_owned = device_last_int(root_ids)
 
     agg_id_owned = allocate_device(backend, Int32, no)
-    amg_assign_compact_agg_ids_kernel!(backend)(agg_id_owned, final_rep, root_ids; ndrange = no)
+    amg_assign_compact_agg_ids_kernel!(backend, 256)(agg_id_owned, final_rep, root_ids; ndrange = no)
 
     free_device_array!(final_rep)
     free_device_array!(is_root)
@@ -1146,6 +1814,45 @@ end
     end
 end
 
+function amg_count_agg_members_cuda_kernel!(agg_counts, agg_id, n_fine::Int32)
+    i = Int32((blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x)
+    if i <= n_fine
+        @inbounds begin
+            I = agg_id[i]
+            if I > Int32(0)
+                CUDA.atomic_add!(pointer(agg_counts, Int(I)), Int32(1))
+            end
+        end
+    end
+    return nothing
+end
+
+@kernel function amg_build_agg_ptr_and_cursor_kernel!(agg_ptr, agg_cursor, @Const(agg_ends))
+    I = Int32(@index(Global))
+    @inbounds begin
+        start_pos = I == Int32(1) ? Int32(1) : (Int32(agg_ends[I - Int32(1)]) + Int32(1))
+        if I == Int32(1)
+            agg_ptr[1] = Int32(1)
+        end
+        agg_ptr[I + Int32(1)] = Int32(agg_ends[I]) + Int32(1)
+        agg_cursor[I] = start_pos
+    end
+end
+
+function amg_scatter_agg_members_cuda_kernel!(agg_members, agg_cursor, agg_id, n_fine::Int32)
+    i = Int32((blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x)
+    if i <= n_fine
+        @inbounds begin
+            I = agg_id[i]
+            if I > Int32(0)
+                pos = CUDA.atomic_add!(pointer(agg_cursor, Int(I)), Int32(1))
+                agg_members[pos] = i
+            end
+        end
+    end
+    return nothing
+end
+
 function build_prolongation_csr(
     backend,
     agg_id_total::AbstractVector{Int32},
@@ -1154,10 +1861,103 @@ function build_prolongation_csr(
     n_coarse_owned::Int,
     n_coarse_total::Int,
 )
+    if backend isa CPU
+        agg_ptr = Vector{Int32}(undef, n_coarse_owned + 1)
+        agg_ptr[1] = Int32(1)
+        if n_coarse_owned == 0 || n_fine_owned == 0
+            agg_members = Vector{Int32}(undef, 0)
+            return AMGProlongation{typeof(agg_id_total)}(
+                Int32(n_fine_owned),
+                Int32(n_fine_total),
+                Int32(n_coarse_owned),
+                Int32(n_coarse_total),
+                agg_id_total,
+                agg_ptr,
+                agg_members,
+            )
+        end
+        counts = zeros(Int32, n_coarse_owned)
+        @inbounds for i in 1:n_fine_owned
+            I = Int(agg_id_total[i])
+            if I > 0
+                counts[I] += Int32(1)
+            end
+        end
+        total_members = Int32(0)
+        @inbounds for I in 1:n_coarse_owned
+            total_members += counts[I]
+            agg_ptr[I + 1] = total_members + Int32(1)
+        end
+        agg_members = Vector{Int32}(undef, max(Int(total_members), 1))
+        if total_members == Int32(0)
+            agg_members[1] = Int32(1)
+        else
+            cursor = Vector{Int32}(undef, n_coarse_owned)
+            @inbounds for I in 1:n_coarse_owned
+                cursor[I] = agg_ptr[I]
+            end
+            @inbounds for i in 1:n_fine_owned
+                I = Int(agg_id_total[i])
+                if I > 0
+                    pos = cursor[I]
+                    agg_members[pos] = Int32(i)
+                    cursor[I] = pos + Int32(1)
+                end
+            end
+        end
+        return AMGProlongation{typeof(agg_id_total)}(
+            Int32(n_fine_owned),
+            Int32(n_fine_total),
+            Int32(n_coarse_owned),
+            Int32(n_coarse_total),
+            agg_id_total,
+            agg_ptr,
+            agg_members,
+        )
+    end
+
     agg_ptr = allocate_device(backend, Int32, n_coarse_owned + 1)
     if n_coarse_owned == 0 || n_fine_owned == 0
         copyto!(agg_ptr, 1, Int32[1], 1, 1)
         agg_members = allocate_device(backend, Int32, 0)
+        return AMGProlongation{typeof(agg_id_total)}(
+            Int32(n_fine_owned),
+            Int32(n_fine_total),
+            Int32(n_coarse_owned),
+            Int32(n_coarse_total),
+            agg_id_total,
+            agg_ptr,
+            agg_members,
+        )
+    end
+
+    if backend isa CUDABackend
+        agg_counts = zeros_device(backend, Int32, n_coarse_owned)
+        threads = 256
+        blocks = cld(n_fine_owned, threads)
+        CUDA.@cuda threads = threads blocks = blocks amg_count_agg_members_cuda_kernel!(
+            agg_counts,
+            agg_id_total,
+            Int32(n_fine_owned),
+        )
+        agg_ends = cumsum(agg_counts)
+        total_members = device_last_int(agg_ends)
+        agg_cursor = allocate_device(backend, Int32, n_coarse_owned)
+        amg_build_agg_ptr_and_cursor_kernel!(backend, 256)(agg_ptr, agg_cursor, agg_ends; ndrange = n_coarse_owned)
+        free_device_array!(agg_counts)
+        free_device_array!(agg_ends)
+
+        agg_members = allocate_device(backend, Int32, max(total_members, 1))
+        if total_members > 0
+            CUDA.@cuda threads = threads blocks = blocks amg_scatter_agg_members_cuda_kernel!(
+                agg_members,
+                agg_cursor,
+                agg_id_total,
+                Int32(n_fine_owned),
+            )
+        end
+        free_device_array!(agg_cursor)
+
         return AMGProlongation{typeof(agg_id_total)}(
             Int32(n_fine_owned),
             Int32(n_fine_total),
@@ -1174,26 +1974,26 @@ function build_prolongation_csr(
     perm = sortperm(agg_owned_copy)
     sorted_agg = allocate_device(backend, Int32, n_fine_owned)
     sorted_fine = allocate_device(backend, Int32, n_fine_owned)
-    amg_gather_int32_kernel!(backend)(sorted_agg, agg_owned_copy, perm; ndrange = n_fine_owned)
-    amg_gather_perm_int32_kernel!(backend)(sorted_fine, perm; ndrange = n_fine_owned)
+    amg_gather_int32_kernel!(backend, 256)(sorted_agg, agg_owned_copy, perm; ndrange = n_fine_owned)
+    amg_gather_perm_int32_kernel!(backend, 256)(sorted_fine, perm; ndrange = n_fine_owned)
     free_device_array!(agg_owned_copy)
     free_device_array!(perm)
 
     agg_start = zeros_device(backend, Int32, n_coarse_owned)
     agg_end = zeros_device(backend, Int32, n_coarse_owned)
-    amg_find_agg_bounds_kernel!(backend)(agg_start, agg_end, sorted_agg, Int32(n_fine_owned); ndrange = n_fine_owned)
+    amg_find_agg_bounds_kernel!(backend, 256)(agg_start, agg_end, sorted_agg, Int32(n_fine_owned); ndrange = n_fine_owned)
     free_device_array!(sorted_agg)
 
     agg_counts = allocate_device(backend, Int32, n_coarse_owned)
-    amg_compute_agg_counts_kernel!(backend)(agg_counts, agg_start, agg_end; ndrange = n_coarse_owned)
+    amg_compute_agg_counts_kernel!(backend, 256)(agg_counts, agg_start, agg_end; ndrange = n_coarse_owned)
     agg_ends = cumsum(agg_counts)
     total_members = device_last_int(agg_ends)
-    amg_build_agg_ptr_kernel!(backend)(agg_ptr, agg_ends; ndrange = n_coarse_owned)
+    amg_build_agg_ptr_kernel!(backend, 256)(agg_ptr, agg_ends; ndrange = n_coarse_owned)
     free_device_array!(agg_counts)
     free_device_array!(agg_ends)
 
     agg_members = allocate_device(backend, Int32, max(total_members, 1))
-    amg_pack_agg_members_kernel!(backend)(
+    amg_pack_agg_members_kernel!(backend, 256)(
         agg_members,
         agg_ptr,
         agg_start,
@@ -1226,7 +2026,7 @@ end
     @inbounds begin
         I = agg_id[i]
         if I <= Int32(0)
-            fine_edge_counts[i] = Int32(0)
+            fine_edge_counts[i] = Int64(0)
             return
         end
         s = row_ptr[i]
@@ -1238,7 +2038,7 @@ end
                 cnt += Int32(1)
             end
         end
-        fine_edge_counts[i] = cnt
+        fine_edge_counts[i] = Int64(cnt)
     end
 end
 
@@ -1393,20 +2193,149 @@ Compute the exact Galerkin coarse operator `A_c = P^T A P` on-device without
 atomics using edge key sorting and deterministic segmented reduction, preserving
 symmetry, M-matrix sign structure, SPD property, and exact constant nullspace.
 """
+function assemble_galerkin_coarse_matrix_cpu(
+    mat::AMGLevelMatrix,
+    prolong::AMGProlongation,
+    config::AMGConfig,
+)
+    nc_owned = Int(prolong.n_coarse_owned)
+    nc_total = Int(prolong.n_coarse_total)
+    w1, w2 = amg_chebyshev_weights(2.0, config.cheb_lower_ratio)
+
+    row_ptr_c = Vector{Int32}(undef, nc_owned + 1)
+    row_ptr_c[1] = Int32(1)
+    diag_c = zeros(Float64, max(nc_total, 1))
+    diag_excess_c = Vector{Float64}(undef, max(nc_owned, 1))
+    inv_diag_c = Vector{Float64}(undef, max(nc_owned, 1))
+
+    if nc_owned == 0
+        diag_excess_c[1] = 0.0
+        inv_diag_c[1] = 0.0
+        return AMGLevelMatrix{Vector{Int32}, Vector{Float64}}(
+            Int32(0),
+            Int32(nc_total),
+            Int32(0),
+            row_ptr_c,
+            Int32[1],
+            Float64[0.0],
+            diag_c,
+            diag_excess_c,
+            inv_diag_c,
+            w1,
+            w2,
+        )
+    end
+
+    ap = prolong.agg_ptr
+    am = prolong.agg_members
+    aid = prolong.agg_id
+    rp = mat.row_ptr
+    ci = mat.col_idx
+    ew = mat.edge_weight
+    dex = mat.diag_excess
+
+    marker = zeros(Int32, max(nc_total, 1))
+    accum = Vector{Float64}(undef, max(nc_total, 1))
+    row_cols = Int32[]
+    sizehint!(row_cols, 64)
+
+    est_nnz = max(nc_owned * 16, 64)
+    col_idx_c = Vector{Int32}(undef, 0)
+    edge_weight_c = Vector{Float64}(undef, 0)
+    sizehint!(col_idx_c, est_nnz)
+    sizehint!(edge_weight_c, est_nnz)
+
+    @inbounds for I in 1:nc_owned
+        I32 = Int32(I)
+        empty!(row_cols)
+        d_ex = 0.0
+        ms = Int(ap[I])
+        me = Int(ap[I + 1]) - 1
+        for m in ms:me
+            fi = Int(am[m])
+            d_ex += dex[fi]
+            fs = Int(rp[fi])
+            fe = Int(rp[fi + 1]) - 1
+            for k in fs:fe
+                J = aid[ci[k]]
+                w = ew[k]
+                if J <= Int32(0)
+                    d_ex += w
+                elseif J != I32
+                    if marker[J] != I32
+                        marker[J] = I32
+                        accum[J] = w
+                        push!(row_cols, J)
+                    else
+                        accum[J] += w
+                    end
+                end
+            end
+        end
+
+        deg = length(row_cols)
+        for a in 2:deg
+            key = row_cols[a]
+            b = a - 1
+            while b >= 1 && row_cols[b] > key
+                row_cols[b + 1] = row_cols[b]
+                b -= 1
+            end
+            row_cols[b + 1] = key
+        end
+
+        off_sum = 0.0
+        for a in 1:deg
+            J = row_cols[a]
+            w = accum[J]
+            push!(col_idx_c, J)
+            push!(edge_weight_c, w)
+            off_sum += w
+        end
+        row_ptr_c[I + 1] = Int32(length(col_idx_c) + 1)
+        dc = off_sum + d_ex
+        diag_c[I] = dc
+        diag_excess_c[I] = d_ex
+        inv_diag_c[I] = dc > 0.0 ? (1.0 / dc) : 0.0
+    end
+
+    nnz_c = length(col_idx_c)
+    if nnz_c == 0
+        col_idx_c = Int32[1]
+        edge_weight_c = Float64[0.0]
+    end
+    return AMGLevelMatrix{Vector{Int32}, Vector{Float64}}(
+        Int32(nc_owned),
+        Int32(nc_total),
+        Int32(nnz_c),
+        row_ptr_c,
+        col_idx_c,
+        edge_weight_c,
+        diag_c,
+        diag_excess_c,
+        inv_diag_c,
+        w1,
+        w2,
+    )
+end
+
 function assemble_galerkin_coarse_matrix(
     mat::AMGLevelMatrix,
     prolong::AMGProlongation,
     config::AMGConfig,
 )
     backend = KernelAbstractions.get_backend(mat.row_ptr)
+    if backend isa CPU
+        return assemble_galerkin_coarse_matrix_cpu(mat, prolong, config)
+    end
     nf_owned = Int(prolong.n_fine_owned)
     nc_owned = Int(prolong.n_coarse_owned)
     nc_total = Int(prolong.n_coarse_total)
 
     row_ptr_c = allocate_device(backend, Int32, nc_owned + 1)
-    diag_c = zeros_device(backend, Float64, max(nc_total, 1))
-    diag_excess_c = zeros_device(backend, Float64, max(nc_owned, 1))
-    inv_diag_c = zeros_device(backend, Float64, max(nc_owned, 1))
+    diag_c = nc_total > nc_owned ? zeros_device(backend, Float64, max(nc_total, 1)) : allocate_device(backend, Float64, max(nc_total, 1))
+    diag_excess_c = nc_owned > 0 ? allocate_device(backend, Float64, nc_owned) : zeros_device(backend, Float64, 1)
+    inv_diag_c = nc_owned > 0 ? allocate_device(backend, Float64, nc_owned) : zeros_device(backend, Float64, 1)
 
     if nc_owned == 0
         copyto!(row_ptr_c, 1, Int32[1], 1, 1)
@@ -1426,15 +2355,15 @@ function assemble_galerkin_coarse_matrix(
         )
     end
 
-    fine_edge_counts = allocate_device(backend, Int32, nf_owned)
-    amg_count_coarse_edges_kernel!(backend)(
+    fine_edge_counts = allocate_device(backend, Int64, nf_owned)
+    amg_count_coarse_edges_kernel!(backend, 256)(
         fine_edge_counts,
         mat.row_ptr,
         mat.col_idx,
         prolong.agg_id;
         ndrange = nf_owned,
     )
-    fine_edge_ends = cumsum(Int64.(fine_edge_counts))
+    fine_edge_ends = cumsum(fine_edge_counts)
     n_raw = device_last_int(fine_edge_ends)
     free_device_array!(fine_edge_counts)
 
@@ -1444,12 +2373,12 @@ function assemble_galerkin_coarse_matrix(
 
     if n_raw > 0
         fine_edge_offsets = allocate_device(backend, Int64, nf_owned)
-        amg_shift_offsets_int64_kernel!(backend)(fine_edge_offsets, fine_edge_ends; ndrange = nf_owned)
+        amg_shift_offsets_int64_kernel!(backend, 256)(fine_edge_offsets, fine_edge_ends; ndrange = nf_owned)
         free_device_array!(fine_edge_ends)
 
         raw_keys = allocate_device(backend, UInt64, n_raw)
         raw_vals = allocate_device(backend, Float64, n_raw)
-        amg_emit_coarse_edges_kernel!(backend)(
+        amg_emit_coarse_edges_kernel!(backend, 256)(
             raw_keys,
             raw_vals,
             fine_edge_offsets,
@@ -1464,20 +2393,20 @@ function assemble_galerkin_coarse_matrix(
         perm = sortperm(raw_keys)
         s_keys = allocate_device(backend, UInt64, n_raw)
         s_vals = allocate_device(backend, Float64, n_raw)
-        amg_gather_keys_vals_kernel!(backend)(s_keys, s_vals, raw_keys, raw_vals, perm; ndrange = n_raw)
+        amg_gather_keys_vals_kernel!(backend, 256)(s_keys, s_vals, raw_keys, raw_vals, perm; ndrange = n_raw)
         free_device_array!(raw_keys)
         free_device_array!(raw_vals)
         free_device_array!(perm)
 
         is_new = allocate_device(backend, Int32, n_raw)
-        amg_mark_unique_keys_kernel!(backend)(is_new, s_keys; ndrange = n_raw)
+        amg_mark_unique_keys_kernel!(backend, 256)(is_new, s_keys; ndrange = n_raw)
         uniq_id = cumsum(is_new)
         nnz_c = device_last_int(uniq_id)
         free_device_array!(is_new)
 
         seg_start = allocate_device(backend, Int32, nnz_c)
         seg_end = allocate_device(backend, Int32, nnz_c)
-        amg_find_seg_bounds_kernel!(backend)(seg_start, seg_end, s_keys, uniq_id, Int32(n_raw); ndrange = n_raw)
+        amg_find_seg_bounds_kernel!(backend, 256)(seg_start, seg_end, s_keys, uniq_id, Int32(n_raw); ndrange = n_raw)
         free_device_array!(uniq_id)
 
         free_device_array!(col_idx_c)
@@ -1485,7 +2414,7 @@ function assemble_galerkin_coarse_matrix(
         u_row = allocate_device(backend, Int32, nnz_c)
         col_idx_c = allocate_device(backend, Int32, nnz_c)
         edge_weight_c = allocate_device(backend, Float64, nnz_c)
-        amg_reduce_unique_edges_kernel!(backend)(
+        amg_reduce_unique_edges_kernel!(backend, 256)(
             u_row,
             col_idx_c,
             edge_weight_c,
@@ -1502,16 +2431,16 @@ function assemble_galerkin_coarse_matrix(
 
         row_start = zeros_device(backend, Int32, nc_owned)
         row_end = zeros_device(backend, Int32, nc_owned)
-        amg_find_row_bounds_kernel!(backend)(row_start, row_end, u_row, Int32(nnz_c); ndrange = nnz_c)
+        amg_find_row_bounds_kernel!(backend, 256)(row_start, row_end, u_row, Int32(nnz_c); ndrange = nnz_c)
         free_device_array!(u_row)
 
         row_counts_c = allocate_device(backend, Int32, nc_owned)
-        amg_compute_agg_counts_kernel!(backend)(row_counts_c, row_start, row_end; ndrange = nc_owned)
+        amg_compute_agg_counts_kernel!(backend, 256)(row_counts_c, row_start, row_end; ndrange = nc_owned)
         free_device_array!(row_start)
         free_device_array!(row_end)
 
-        row_ends_c = cumsum(Int64.(row_counts_c))
-        amg_build_row_ptr_from_ends_kernel!(backend)(row_ptr_c, row_ends_c; ndrange = nc_owned)
+        row_ends_c = cumsum(row_counts_c)
+        amg_build_row_ptr_from_ends_kernel!(backend, 256)(row_ptr_c, row_ends_c; ndrange = nc_owned)
         free_device_array!(row_counts_c)
         free_device_array!(row_ends_c)
     else
@@ -1519,7 +2448,7 @@ function assemble_galerkin_coarse_matrix(
         fill!(row_ptr_c, Int32(1))
     end
 
-    amg_assemble_coarse_diag_kernel!(backend)(
+    amg_assemble_coarse_diag_kernel!(backend, 256)(
         diag_c,
         diag_excess_c,
         inv_diag_c,
@@ -1585,7 +2514,11 @@ end
 
 @kernel function amg_axpby_kernel!(y, @Const(a), alpha::Float64, @Const(b), beta::Float64)
     i = Int32(@index(Global))
-    @inbounds y[i] = alpha * a[i] + beta * b[i]
+    @inbounds if beta == 0.0
+        y[i] = alpha * a[i]
+    else
+        y[i] = alpha * a[i] + beta * b[i]
+    end
 end
 
 @kernel function amg_reduce5_step1_kernel!(
@@ -1825,6 +2758,326 @@ function amg_reduce3(
     return pcg_allreduce_tuple(loc, amg.comm)
 end
 
+@kernel function amg_spmv_reduce5_kernel!(
+    v1,
+    red_out,
+    @Const(c1),
+    @Const(b),
+    @Const(row_ptr),
+    @Const(col_idx),
+    @Const(edge_weight),
+    @Const(diag),
+    n::Int32,
+    n_groups::Int32,
+)
+    tid = Int32(@index(Local))
+    bid = Int32(@index(Group))
+    s1 = @localmem Float64 (AMG_REDUCE_BLOCK_SIZE,)
+    s2 = @localmem Float64 (AMG_REDUCE_BLOCK_SIZE,)
+    s3 = @localmem Float64 (AMG_REDUCE_BLOCK_SIZE,)
+    s4 = @localmem Float64 (AMG_REDUCE_BLOCK_SIZE,)
+    s5 = @localmem Float64 (AMG_REDUCE_BLOCK_SIZE,)
+
+    l1 = 0.0
+    l2 = 0.0
+    l3 = 0.0
+    l4 = 0.0
+    l5 = 0.0
+    stride = n_groups * Int32(AMG_REDUCE_BLOCK_SIZE)
+    idx = (bid - Int32(1)) * Int32(AMG_REDUCE_BLOCK_SIZE) + tid
+    @inbounds while idx <= n
+        c1i = c1[idx]
+        acc = diag[idx] * c1i
+        s = row_ptr[idx]
+        e = row_ptr[idx + Int32(1)] - Int32(1)
+        for k in s:e
+            acc -= edge_weight[k] * c1[col_idx[k]]
+        end
+        v1[idx] = acc
+        bi = b[idx]
+        l1 += c1i * acc
+        l2 += c1i * bi
+        l3 += bi * bi
+        l4 += bi * acc
+        l5 += acc * acc
+        idx += stride
+    end
+
+    @inbounds begin
+        s1[tid] = l1
+        s2[tid] = l2
+        s3[tid] = l3
+        s4[tid] = l4
+        s5[tid] = l5
+    end
+    @synchronize()
+
+    off = Int32(AMG_REDUCE_BLOCK_SIZE ÷ 2)
+    while off >= Int32(1)
+        if tid <= off
+            @inbounds begin
+                s1[tid] += s1[tid + off]
+                s2[tid] += s2[tid + off]
+                s3[tid] += s3[tid + off]
+                s4[tid] += s4[tid + off]
+                s5[tid] += s5[tid + off]
+            end
+        end
+        @synchronize()
+        off >>= 1
+    end
+
+    if tid == Int32(1)
+        base = (bid - Int32(1)) * Int32(5)
+        @inbounds begin
+            red_out[base + Int32(1)] = s1[1]
+            red_out[base + Int32(2)] = s2[1]
+            red_out[base + Int32(3)] = s3[1]
+            red_out[base + Int32(4)] = s4[1]
+            red_out[base + Int32(5)] = s5[1]
+        end
+    end
+end
+
+@kernel function amg_spmv_reduce3_kernel!(
+    v2,
+    red_out,
+    @Const(c2),
+    @Const(v1),
+    @Const(t),
+    @Const(row_ptr),
+    @Const(col_idx),
+    @Const(edge_weight),
+    @Const(diag),
+    n::Int32,
+    n_groups::Int32,
+)
+    tid = Int32(@index(Local))
+    bid = Int32(@index(Group))
+    s1 = @localmem Float64 (AMG_REDUCE_BLOCK_SIZE,)
+    s2 = @localmem Float64 (AMG_REDUCE_BLOCK_SIZE,)
+    s3 = @localmem Float64 (AMG_REDUCE_BLOCK_SIZE,)
+
+    l1 = 0.0
+    l2 = 0.0
+    l3 = 0.0
+    stride = n_groups * Int32(AMG_REDUCE_BLOCK_SIZE)
+    idx = (bid - Int32(1)) * Int32(AMG_REDUCE_BLOCK_SIZE) + tid
+    @inbounds while idx <= n
+        c2i = c2[idx]
+        acc = diag[idx] * c2i
+        s = row_ptr[idx]
+        e = row_ptr[idx + Int32(1)] - Int32(1)
+        for k in s:e
+            acc -= edge_weight[k] * c2[col_idx[k]]
+        end
+        v2[idx] = acc
+        l1 += c2i * v1[idx]
+        l2 += c2i * acc
+        l3 += c2i * t[idx]
+        idx += stride
+    end
+
+    @inbounds begin
+        s1[tid] = l1
+        s2[tid] = l2
+        s3[tid] = l3
+    end
+    @synchronize()
+
+    off = Int32(AMG_REDUCE_BLOCK_SIZE ÷ 2)
+    while off >= Int32(1)
+        if tid <= off
+            @inbounds begin
+                s1[tid] += s1[tid + off]
+                s2[tid] += s2[tid + off]
+                s3[tid] += s3[tid + off]
+            end
+        end
+        @synchronize()
+        off >>= 1
+    end
+
+    if tid == Int32(1)
+        base = (bid - Int32(1)) * Int32(3)
+        @inbounds begin
+            red_out[base + Int32(1)] = s1[1]
+            red_out[base + Int32(2)] = s2[1]
+            red_out[base + Int32(3)] = s3[1]
+        end
+    end
+end
+
+function amg_spmv_reduce5(
+    backend,
+    amg::AMGHierarchy,
+    v1::AbstractVector{Float64},
+    c1::AbstractVector{Float64},
+    b::AbstractVector{Float64},
+    mat::AMGLevelMatrix,
+    n::Int,
+)
+    loc = if n <= 0
+        (0.0, 0.0, 0.0, 0.0, 0.0)
+    elseif backend isa CPU
+        rp = mat.row_ptr
+        ci = mat.col_idx
+        ew = mat.edge_weight
+        dg = mat.diag
+        s1 = 0.0
+        s2 = 0.0
+        s3 = 0.0
+        s4 = 0.0
+        s5 = 0.0
+        @inbounds for i in 1:n
+            c1i = c1[i]
+            acc = dg[i] * c1i
+            s = Int(rp[i])
+            e = Int(rp[i + 1]) - 1
+            for k in s:e
+                acc -= ew[k] * c1[ci[k]]
+            end
+            v1[i] = acc
+            bi = b[i]
+            s1 += c1i * acc
+            s2 += c1i * bi
+            s3 += bi * bi
+            s4 += bi * acc
+            s5 += acc * acc
+        end
+        (s1, s2, s3, s4, s5)
+    else
+        n_groups = min(cld(n, AMG_REDUCE_BLOCK_SIZE), AMG_REDUCE_MAX_BLOCKS)
+        if backend isa CUDABackend
+            CUDA.@cuda threads = AMG_REDUCE_BLOCK_SIZE blocks = n_groups amg_spmv_reduce5_cuda_kernel!(
+                v1,
+                amg.red_dev,
+                c1,
+                b,
+                mat.row_ptr,
+                mat.col_idx,
+                mat.edge_weight,
+                mat.diag,
+                Int32(n),
+                Int32(n_groups),
+            )
+        else
+            amg_spmv_reduce5_kernel!(backend, AMG_REDUCE_BLOCK_SIZE)(
+                v1,
+                amg.red_dev,
+                c1,
+                b,
+                mat.row_ptr,
+                mat.col_idx,
+                mat.edge_weight,
+                mat.diag,
+                Int32(n),
+                Int32(n_groups);
+                ndrange = n_groups * AMG_REDUCE_BLOCK_SIZE,
+            )
+        end
+        n_vals = 5 * n_groups
+        copyto!(amg.red_host, 1, amg.red_dev, 1, n_vals)
+        s1 = 0.0
+        s2 = 0.0
+        s3 = 0.0
+        s4 = 0.0
+        s5 = 0.0
+        @inbounds for g in 0:(n_groups - 1)
+            base = 5 * g
+            s1 += amg.red_host[base + 1]
+            s2 += amg.red_host[base + 2]
+            s3 += amg.red_host[base + 3]
+            s4 += amg.red_host[base + 4]
+            s5 += amg.red_host[base + 5]
+        end
+        (s1, s2, s3, s4, s5)
+    end
+    return pcg_allreduce_tuple(loc, amg.comm)
+end
+
+function amg_spmv_reduce3(
+    backend,
+    amg::AMGHierarchy,
+    v2::AbstractVector{Float64},
+    c2::AbstractVector{Float64},
+    v1::AbstractVector{Float64},
+    t::AbstractVector{Float64},
+    mat::AMGLevelMatrix,
+    n::Int,
+)
+    loc = if n <= 0
+        (0.0, 0.0, 0.0)
+    elseif backend isa CPU
+        rp = mat.row_ptr
+        ci = mat.col_idx
+        ew = mat.edge_weight
+        dg = mat.diag
+        s1 = 0.0
+        s2 = 0.0
+        s3 = 0.0
+        @inbounds for i in 1:n
+            c2i = c2[i]
+            acc = dg[i] * c2i
+            s = Int(rp[i])
+            e = Int(rp[i + 1]) - 1
+            for k in s:e
+                acc -= ew[k] * c2[ci[k]]
+            end
+            v2[i] = acc
+            s1 += c2i * v1[i]
+            s2 += c2i * acc
+            s3 += c2i * t[i]
+        end
+        (s1, s2, s3)
+    else
+        n_groups = min(cld(n, AMG_REDUCE_BLOCK_SIZE), AMG_REDUCE_MAX_BLOCKS)
+        if backend isa CUDABackend
+            CUDA.@cuda threads = AMG_REDUCE_BLOCK_SIZE blocks = n_groups amg_spmv_reduce3_cuda_kernel!(
+                v2,
+                amg.red_dev,
+                c2,
+                v1,
+                t,
+                mat.row_ptr,
+                mat.col_idx,
+                mat.edge_weight,
+                mat.diag,
+                Int32(n),
+                Int32(n_groups),
+            )
+        else
+            amg_spmv_reduce3_kernel!(backend, AMG_REDUCE_BLOCK_SIZE)(
+                v2,
+                amg.red_dev,
+                c2,
+                v1,
+                t,
+                mat.row_ptr,
+                mat.col_idx,
+                mat.edge_weight,
+                mat.diag,
+                Int32(n),
+                Int32(n_groups);
+                ndrange = n_groups * AMG_REDUCE_BLOCK_SIZE,
+            )
+        end
+        n_vals = 3 * n_groups
+        copyto!(amg.red_host, 1, amg.red_dev, 1, n_vals)
+        s1 = 0.0
+        s2 = 0.0
+        s3 = 0.0
+        @inbounds for g in 0:(n_groups - 1)
+            base = 3 * g
+            s1 += amg.red_host[base + 1]
+            s2 += amg.red_host[base + 2]
+            s3 += amg.red_host[base + 3]
+        end
+        (s1, s2, s3)
+    end
+    return pcg_allreduce_tuple(loc, amg.comm)
+end
+
 function build_coarse_direct_solver(mat::AMGLevelMatrix, zero_mean::Bool)
     n = Int(mat.n_owned)
     row_ptr_h = to_host(mat.row_ptr)
@@ -1954,60 +3207,20 @@ function apply_coarse_direct!(
     return x
 end
 
-function mirror_gpu_tail_to_cpu(
-    gpu_levels::Vector{AMGLevel{VI, VF, Any}},
-    start_idx::Int,
-    coarse_direct::Union{Nothing, AMGCoarseDirect},
-    config::AMGConfig,
-    zero_mean::Bool,
-) where {VI, VF}
-    cpu_levels = Vector{AMGLevel{Vector{Int32}, Vector{Float64}, Any}}()
-    n_tot_lvls = length(gpu_levels)
-    for k in start_idx:n_tot_lvls
-        gl = gpu_levels[k]
-        gm = gl.mat
-        cm = AMGLevelMatrix{Vector{Int32}, Vector{Float64}}(
-            gm.n_owned,
-            gm.n_total,
-            gm.nnz_off,
-            to_host(gm.row_ptr),
-            to_host(gm.col_idx),
-            to_host(gm.edge_weight),
-            to_host(gm.diag),
-            to_host(gm.diag_excess),
-            to_host(gm.inv_diag),
-            gm.omega1,
-            gm.omega2,
-        )
-        cp = if gl.prolong !== nothing && k < n_tot_lvls
-            gp = gl.prolong
-            AMGProlongation{Vector{Int32}}(
-                gp.n_fine_owned,
-                gp.n_fine_total,
-                gp.n_coarse_owned,
-                gp.n_coarse_total,
-                to_host(gp.agg_id),
-                to_host(gp.agg_ptr),
-                to_host(gp.agg_members),
-            )
-        else
-            nothing
-        end
-        push!(cpu_levels, make_amg_level(cm, cp, nothing, gl.global_n, false; alloc_kcycle_bufs = true))
-    end
-    local_amg = AMGHierarchy{Vector{Int32}, Vector{Float64}}(
-        config,
-        zero_mean,
-        nothing,
-        cpu_levels,
-        coarse_direct,
-        nothing,
-        nothing,
-        zeros(Float64, 5 * AMG_REDUCE_MAX_BLOCKS),
-        zeros(Float64, 5 * AMG_REDUCE_MAX_BLOCKS),
+function copy_amg_matrix_to_host(gm::AMGLevelMatrix)
+    return AMGLevelMatrix{Vector{Int32}, Vector{Float64}}(
+        gm.n_owned,
+        gm.n_total,
+        gm.nnz_off,
+        to_host(gm.row_ptr),
+        to_host(gm.col_idx),
+        to_host(gm.edge_weight),
+        to_host(gm.diag),
+        to_host(gm.diag_excess),
+        to_host(gm.inv_diag),
+        gm.omega1,
+        gm.omega2,
     )
-    n_entry = Int(gpu_levels[start_idx].mat.n_owned)
-    return AMGCpuTail(local_amg, Int32(n_entry), zeros(Float64, n_entry), zeros(Float64, n_entry))
 end
 
 function build_agglomerated_cpu_tail(
@@ -2095,13 +3308,27 @@ function build_agglomerated_cpu_tail(
         w2,
     )
 
+    local_cfg = AMGConfig(
+        cycle = config.cycle,
+        smoother = config.smoother,
+        aggr_passes = config.aggr_passes,
+        matching_rounds = config.matching_rounds,
+        strength_theta = config.strength_theta,
+        diag_drop_factor = config.diag_drop_factor,
+        cheb_lower_ratio = config.cheb_lower_ratio,
+        jacobi_omega = config.jacobi_omega,
+        coarse_direct_threshold = config.coarse_direct_threshold,
+        cpu_coarse_threshold = config.cpu_coarse_threshold,
+        agglomerate_threshold = config.agglomerate_threshold,
+        max_levels = config.max_levels,
+    )
     local_amg = build_amg_hierarchy(
         mat_glob;
-        config = config,
+        config = local_cfg,
         zero_mean = zero_mean,
         halo = nothing,
         comm = nothing,
-        alloc_finest_kcycle = true,
+        alloc_finest_kcycle = false,
     )
 
     return AMGAgglomeratedTail(
@@ -2122,20 +3349,41 @@ end
 function make_amg_level(
     mat::AMGLevelMatrix{VI, VF},
     prolong::Union{Nothing, AMGProlongation{VI}},
-    halo,
+    halo::HM,
     global_n::Int64,
     is_finest::Bool;
     alloc_kcycle_bufs::Bool = !is_finest,
-) where {VI, VF}
+    is_tail_entry::Bool = false,
+) where {VI, VF, HM}
     backend = KernelAbstractions.get_backend(mat.diag)
+    no = Int(mat.n_owned)
     nt = max(Int(mat.n_total), 1)
-    r_buf = zeros_device(backend, Float64, nt)
-    tmp_buf = zeros_device(backend, Float64, nt)
-    empty_v = zeros_device(backend, Float64, 1)
-    x_buf = is_finest ? empty_v : zeros_device(backend, Float64, nt)
-    b_buf = is_finest ? empty_v : zeros_device(backend, Float64, nt)
+    need_halo_zero = nt > no
+    alloc_vec(n) = need_halo_zero ? zeros_device(backend, Float64, n) : allocate_device(backend, Float64, n)
+    empty_v = allocate_device(backend, Float64, 0)
+    if is_tail_entry
+        return AMGLevel{VI, VF, HM}(
+            mat,
+            prolong,
+            halo,
+            global_n,
+            empty_v,
+            empty_v,
+            allocate_device(backend, Float64, nt),
+            allocate_device(backend, Float64, nt),
+            empty_v,
+            empty_v,
+            empty_v,
+            empty_v,
+            empty_v,
+        )
+    end
+    r_buf = (backend isa CPU || backend isa CUDABackend) ? empty_v : allocate_device(backend, Float64, nt)
+    tmp_buf = alloc_vec(nt)
+    x_buf = is_finest ? empty_v : alloc_vec(nt)
+    b_buf = is_finest ? empty_v : allocate_device(backend, Float64, nt)
     if !alloc_kcycle_bufs
-        return AMGLevel{VI, VF, Any}(
+        return AMGLevel{VI, VF, HM}(
             mat,
             prolong,
             halo,
@@ -2151,7 +3399,7 @@ function make_amg_level(
             empty_v,
         )
     end
-    return AMGLevel{VI, VF, Any}(
+    return AMGLevel{VI, VF, HM}(
         mat,
         prolong,
         halo,
@@ -2160,11 +3408,11 @@ function make_amg_level(
         tmp_buf,
         x_buf,
         b_buf,
-        zeros_device(backend, Float64, nt),
-        zeros_device(backend, Float64, nt),
-        zeros_device(backend, Float64, nt),
-        zeros_device(backend, Float64, nt),
-        zeros_device(backend, Float64, nt),
+        alloc_vec(nt),
+        allocate_device(backend, Float64, nt),
+        alloc_vec(nt),
+        allocate_device(backend, Float64, nt),
+        allocate_device(backend, Float64, nt),
     )
 end
 
@@ -2177,7 +3425,10 @@ starting from level-0 CSR operator `mat0`.
 When `comm !== nothing` and `halo !== nothing`, builds strictly rank-local
 aggregates with lightweight global coarse halo exchanges and automatically
 agglomerates onto a replicated local CPU hierarchy once global DOFs fall below
-`config.agglomerate_threshold`.
+`config.agglomerate_threshold`. On single-GPU backends, transfers coarsening
+directly to a host CPU tail once coarse DOFs fall at or below
+`config.cpu_coarse_threshold`, preserving exact K-cycle parity without
+launching tiny coarse-grid CUDA kernels.
 """
 function build_amg_hierarchy(
     mat0::AMGLevelMatrix{VI, VF};
@@ -2186,12 +3437,14 @@ function build_amg_hierarchy(
     halo = nothing,
     comm = nothing,
     alloc_finest_kcycle::Bool = false,
+    level_parity_offset::Int = 0,
 ) where {VI, VF}
     backend = KernelAbstractions.get_backend(mat0.diag)
     is_dist = (comm !== nothing) && (halo !== nothing) && (Int(MPI.Comm_size(comm)) > 1)
     global_n_cur = is_dist ? Int64(MPI.Allreduce(Int64(mat0.n_owned), MPI.SUM, comm)) : Int64(mat0.n_owned)
 
-    levels = Vector{AMGLevel{VI, VF, Any}}()
+    HM = is_dist ? typeof(halo) : Nothing
+    levels = Vector{AMGLevel{VI, VF, HM}}()
     coarse_direct = nothing
     cpu_tail = nothing
     agglomerated_tail = nothing
@@ -2203,17 +3456,42 @@ function build_amg_hierarchy(
 
     while true
         is_finest = (lvl_idx == 1)
-        need_kbuf = !is_finest || alloc_finest_kcycle
+        global_lvl = lvl_idx + level_parity_offset
+        need_kbuf = (config.cycle == :kcycle) && (is_finest ? alloc_finest_kcycle : iseven(global_lvl))
 
-        if is_dist && (global_n_cur <= Int64(config.agglomerate_threshold) || lvl_idx >= Int(config.max_levels))
+        if is_dist && (global_n_cur <= Int64(config.agglomerate_threshold) || global_lvl >= Int(config.max_levels))
             agglomerated_tail = build_agglomerated_cpu_tail(cur_mat, cur_halo, comm, config, zero_mean)
             push!(levels, make_amg_level(cur_mat, nothing, cur_halo, global_n_cur, is_finest; alloc_kcycle_bufs = need_kbuf))
             break
         end
 
-        if !is_dist && (global_n_cur <= Int64(config.coarse_direct_threshold) || lvl_idx >= Int(config.max_levels))
+        if !is_dist && (global_n_cur <= Int64(config.coarse_direct_threshold) || global_lvl >= Int(config.max_levels))
             coarse_direct = build_coarse_direct_solver(cur_mat, zero_mean)
             push!(levels, make_amg_level(cur_mat, nothing, nothing, global_n_cur, is_finest; alloc_kcycle_bufs = need_kbuf))
+            break
+        end
+
+        if !is_dist && is_gpu && lvl_idx >= 2 && global_n_cur <= Int64(config.cpu_coarse_threshold)
+            cpu_mat = copy_amg_matrix_to_host(cur_mat)
+            kcycle_entry = (config.cycle == :kcycle) && iseven(global_lvl)
+            local_amg = build_amg_hierarchy(
+                cpu_mat;
+                config = config,
+                zero_mean = zero_mean,
+                halo = nothing,
+                comm = nothing,
+                alloc_finest_kcycle = kcycle_entry,
+                level_parity_offset = global_lvl - 1,
+            )
+            n_entry = Int(cur_mat.n_owned)
+            cpu_tail = AMGCpuTail(
+                local_amg,
+                Int32(n_entry),
+                kcycle_entry && length(local_amg.levels) > 1,
+                zeros(Float64, n_entry),
+                zeros(Float64, n_entry),
+            )
+            push!(levels, make_amg_level(cur_mat, nothing, nothing, global_n_cur, is_finest; alloc_kcycle_bufs = false, is_tail_entry = true))
             break
         end
 
@@ -2266,71 +3544,11 @@ function build_amg_hierarchy(
         lvl_idx += 1
     end
 
-    if !is_dist && is_gpu && length(levels) >= 3
-        tail_idx = 0
-        for k in 2:(length(levels) - 1)
-            if levels[k].global_n <= Int64(config.cpu_coarse_threshold)
-                tail_idx = k
-                break
-            end
-        end
-        if tail_idx > 0
-            cpu_tail = mirror_gpu_tail_to_cpu(levels, tail_idx, coarse_direct, config, zero_mean)
-            for k in (tail_idx + 1):length(levels)
-                gl = levels[k]
-                gm = gl.mat
-                free_device_array!(gm.row_ptr)
-                free_device_array!(gm.col_idx)
-                free_device_array!(gm.edge_weight)
-                free_device_array!(gm.diag)
-                free_device_array!(gm.diag_excess)
-                free_device_array!(gm.inv_diag)
-                if gl.prolong !== nothing
-                    free_device_array!(gl.prolong.agg_id)
-                    free_device_array!(gl.prolong.agg_ptr)
-                    free_device_array!(gl.prolong.agg_members)
-                end
-                free_device_array!(gl.r_buf)
-                free_device_array!(gl.tmp_buf)
-                free_device_array!(gl.x_buf)
-                free_device_array!(gl.b_buf)
-                free_device_array!(gl.c1_buf)
-                free_device_array!(gl.v1_buf)
-                free_device_array!(gl.c2_buf)
-                free_device_array!(gl.v2_buf)
-                free_device_array!(gl.t_buf)
-            end
-            entry_lvl = levels[tail_idx]
-            if entry_lvl.prolong !== nothing
-                free_device_array!(entry_lvl.prolong.agg_id)
-                free_device_array!(entry_lvl.prolong.agg_ptr)
-                free_device_array!(entry_lvl.prolong.agg_members)
-            end
-            levels[tail_idx] = AMGLevel{VI, VF, Any}(
-                entry_lvl.mat,
-                nothing,
-                nothing,
-                entry_lvl.global_n,
-                entry_lvl.r_buf,
-                entry_lvl.tmp_buf,
-                entry_lvl.x_buf,
-                entry_lvl.b_buf,
-                entry_lvl.c1_buf,
-                entry_lvl.v1_buf,
-                entry_lvl.c2_buf,
-                entry_lvl.v2_buf,
-                entry_lvl.t_buf,
-            )
-            resize!(levels, tail_idx)
-            coarse_direct = nothing
-        end
-    end
-
     red_len = 5 * AMG_REDUCE_MAX_BLOCKS
-    red_dev = zeros_device(backend, Float64, red_len)
-    red_host = zeros(Float64, red_len)
+    red_dev = is_gpu ? allocate_device(backend, Float64, red_len) : zeros(Float64, 0)
+    red_host = is_gpu ? zeros(Float64, red_len) : zeros(Float64, 0)
 
-    return AMGHierarchy{VI, VF}(
+    return AMGHierarchy(
         config,
         zero_mean,
         is_dist ? comm : nothing,
@@ -2340,6 +3558,7 @@ function build_amg_hierarchy(
         agglomerated_tail,
         red_dev,
         red_host,
+        Int32(level_parity_offset),
     )
 end
 
@@ -2419,20 +3638,52 @@ function amg_presmooth!(
             end
         end
         return x
+    elseif backend isa CUDABackend
+        if config.smoother == :jacobi
+            if no > 0
+                CUDA.@cuda threads = 256 blocks = cld(no, 256) amg_scale_inv_diag_cuda_kernel!(
+                    x, b, mat.inv_diag, config.jacobi_omega, Int32(no),
+                )
+            end
+        else
+            if no > 0
+                CUDA.@cuda threads = 256 blocks = cld(no, 256) amg_scale_inv_diag_cuda_kernel!(
+                    lvl.tmp_buf, b, mat.inv_diag, mat.omega1, Int32(no),
+                )
+            end
+            if lvl.halo !== nothing
+                exchange_halo!(lvl.tmp_buf, lvl.halo)
+            end
+            if no > 0
+                CUDA.@cuda threads = 256 blocks = cld(no, 256) amg_damped_jacobi_step_cuda_kernel!(
+                    x,
+                    lvl.tmp_buf,
+                    b,
+                    mat.row_ptr,
+                    mat.col_idx,
+                    mat.edge_weight,
+                    mat.diag,
+                    mat.inv_diag,
+                    mat.omega2,
+                    Int32(no),
+                )
+            end
+        end
+        return x
     end
     if config.smoother == :jacobi
         if no > 0
-            amg_scale_inv_diag_kernel!(backend)(x, b, mat.inv_diag, config.jacobi_omega; ndrange = no)
+            amg_scale_inv_diag_kernel!(backend, 256)(x, b, mat.inv_diag, config.jacobi_omega; ndrange = no)
         end
     else
         if no > 0
-            amg_scale_inv_diag_kernel!(backend)(lvl.tmp_buf, b, mat.inv_diag, mat.omega1; ndrange = no)
+            amg_scale_inv_diag_kernel!(backend, 256)(lvl.tmp_buf, b, mat.inv_diag, mat.omega1; ndrange = no)
         end
         if lvl.halo !== nothing
             exchange_halo!(lvl.tmp_buf, lvl.halo)
         end
         if no > 0
-            amg_damped_jacobi_step_kernel!(backend)(
+            amg_damped_jacobi_step_kernel!(backend, 256)(
                 x,
                 lvl.tmp_buf,
                 b,
@@ -2514,13 +3765,70 @@ function amg_postsmooth!(
             end
         end
         return x
+    elseif backend isa CUDABackend
+        if config.smoother == :jacobi
+            if lvl.halo !== nothing
+                exchange_halo!(x, lvl.halo)
+            end
+            if no > 0
+                CUDA.@cuda threads = 256 blocks = cld(no, 256) amg_damped_jacobi_step_cuda_kernel!(
+                    lvl.tmp_buf,
+                    x,
+                    b,
+                    mat.row_ptr,
+                    mat.col_idx,
+                    mat.edge_weight,
+                    mat.diag,
+                    mat.inv_diag,
+                    config.jacobi_omega,
+                    Int32(no),
+                )
+                copyto!(x, 1, lvl.tmp_buf, 1, no)
+            end
+        else
+            if lvl.halo !== nothing
+                exchange_halo!(x, lvl.halo)
+            end
+            if no > 0
+                CUDA.@cuda threads = 256 blocks = cld(no, 256) amg_damped_jacobi_step_cuda_kernel!(
+                    lvl.tmp_buf,
+                    x,
+                    b,
+                    mat.row_ptr,
+                    mat.col_idx,
+                    mat.edge_weight,
+                    mat.diag,
+                    mat.inv_diag,
+                    mat.omega2,
+                    Int32(no),
+                )
+            end
+            if lvl.halo !== nothing
+                exchange_halo!(lvl.tmp_buf, lvl.halo)
+            end
+            if no > 0
+                CUDA.@cuda threads = 256 blocks = cld(no, 256) amg_damped_jacobi_step_cuda_kernel!(
+                    x,
+                    lvl.tmp_buf,
+                    b,
+                    mat.row_ptr,
+                    mat.col_idx,
+                    mat.edge_weight,
+                    mat.diag,
+                    mat.inv_diag,
+                    mat.omega1,
+                    Int32(no),
+                )
+            end
+        end
+        return x
     end
     if config.smoother == :jacobi
         if lvl.halo !== nothing
             exchange_halo!(x, lvl.halo)
         end
         if no > 0
-            amg_damped_jacobi_step_kernel!(backend)(
+            amg_damped_jacobi_step_kernel!(backend, 256)(
                 lvl.tmp_buf,
                 x,
                 b,
@@ -2539,7 +3847,7 @@ function amg_postsmooth!(
             exchange_halo!(x, lvl.halo)
         end
         if no > 0
-            amg_damped_jacobi_step_kernel!(backend)(
+            amg_damped_jacobi_step_kernel!(backend, 256)(
                 lvl.tmp_buf,
                 x,
                 b,
@@ -2556,7 +3864,7 @@ function amg_postsmooth!(
             exchange_halo!(lvl.tmp_buf, lvl.halo)
         end
         if no > 0
-            amg_damped_jacobi_step_kernel!(backend)(
+            amg_damped_jacobi_step_kernel!(backend, 256)(
                 x,
                 lvl.tmp_buf,
                 b,
@@ -2588,11 +3896,7 @@ function apply_agglomerated_tail!(
         VBuffer(tail.rhs_glob, tail.rank_counts, tail.rank_displs),
         tail.comm,
     )
-    if use_kcycle && length(tail.local_amg.levels) > 1
-        amg_kcycle!(tail.sol_glob, tail.rhs_glob, tail.local_amg, 1)
-    else
-        apply_amg_preconditioner!(tail.sol_glob, tail.rhs_glob, tail.local_amg)
-    end
+    apply_amg_preconditioner!(tail.sol_glob, tail.rhs_glob, tail.local_amg)
     if nl > 0
         off = Int(tail.rank_offset)
         @inbounds for i in 1:nl
@@ -2612,7 +3916,7 @@ function apply_cpu_tail!(
     n = Int(tail.n)
     n == 0 && return x
     copyto!(tail.rhs_host, 1, b, 1, n)
-    if use_kcycle && length(tail.local_amg.levels) > 1
+    if use_kcycle && tail.kcycle_entry
         amg_kcycle!(tail.sol_host, tail.rhs_host, tail.local_amg, 1)
     else
         apply_amg_preconditioner!(tail.sol_host, tail.rhs_host, tail.local_amg)
@@ -2629,13 +3933,14 @@ function amg_bcycle!(
 )
     lvl = amg.levels[lvl_idx]
     n_levels = length(amg.levels)
+    global_lvl = lvl_idx + Int(amg.level_parity_offset)
 
     if lvl_idx == n_levels
         if amg.agglomerated_tail !== nothing
             use_k = (amg.config.cycle == :kcycle) && (lvl_idx > 1)
             return apply_agglomerated_tail!(x, b, amg.agglomerated_tail, use_k)
         elseif amg.cpu_tail !== nothing
-            use_k = (amg.config.cycle == :kcycle) && (lvl_idx > 1)
+            use_k = (amg.config.cycle == :kcycle) && iseven(global_lvl)
             return apply_cpu_tail!(x, b, amg.cpu_tail, use_k)
         elseif amg.coarse_direct !== nothing
             return apply_coarse_direct!(x, b, amg.coarse_direct)
@@ -2653,56 +3958,61 @@ function amg_bcycle!(
     if lvl.halo !== nothing
         exchange_halo!(x, lvl.halo)
     end
-    if no > 0
-        if backend isa CPU
-            rp = mat.row_ptr
-            ci = mat.col_idx
-            ew = mat.edge_weight
-            dg = mat.diag
-            rb = lvl.r_buf
-            @inbounds for c in 1:no
-                acc = dg[c] * x[c]
-                s = Int(rp[c])
-                e = Int(rp[c + 1]) - 1
-                for k in s:e
-                    acc -= ew[k] * x[ci[k]]
-                end
-                rb[c] = b[c] - acc
-            end
-        else
-            amg_residual_kernel!(backend)(
-                lvl.r_buf,
-                b,
-                x,
-                mat.row_ptr,
-                mat.col_idx,
-                mat.edge_weight,
-                mat.diag;
-                ndrange = no,
-            )
-        end
-    end
-
     prolong = lvl.prolong
     next_lvl = amg.levels[lvl_idx + 1]
     nc = Int(prolong.n_coarse_owned)
     if nc > 0
         if backend isa CPU
+            rp = mat.row_ptr
+            ci = mat.col_idx
+            ew = mat.edge_weight
+            dg = mat.diag
             ap = prolong.agg_ptr
             am = prolong.agg_members
-            rf = lvl.r_buf
             bc = next_lvl.b_buf
             @inbounds for I in 1:nc
-                acc = 0.0
-                s = Int(ap[I])
-                e = Int(ap[I + 1]) - 1
-                for k in s:e
-                    acc += rf[am[k]]
+                sa = Int(ap[I])
+                ea = Int(ap[I + 1]) - 1
+                r_sum = 0.0
+                for m in sa:ea
+                    c = Int(am[m])
+                    acc = dg[c] * x[c]
+                    sr = Int(rp[c])
+                    er = Int(rp[c + 1]) - 1
+                    for k in sr:er
+                        acc -= ew[k] * x[ci[k]]
+                    end
+                    r_sum += b[c] - acc
                 end
-                bc[I] = acc
+                bc[I] = r_sum
             end
+        elseif backend isa CUDABackend
+            CUDA.@cuda threads = 256 blocks = cld(nc, 256) amg_residual_restrict_cuda_kernel!(
+                next_lvl.b_buf,
+                b,
+                x,
+                mat.row_ptr,
+                mat.col_idx,
+                mat.edge_weight,
+                mat.diag,
+                prolong.agg_ptr,
+                prolong.agg_members,
+                Int32(nc),
+            )
         else
-            amg_restrict_kernel!(backend)(
+            if no > 0
+                amg_residual_kernel!(backend, 256)(
+                    lvl.r_buf,
+                    b,
+                    x,
+                    mat.row_ptr,
+                    mat.col_idx,
+                    mat.edge_weight,
+                    mat.diag;
+                    ndrange = no,
+                )
+            end
+            amg_restrict_kernel!(backend, 256)(
                 next_lvl.b_buf,
                 lvl.r_buf,
                 prolong.agg_ptr,
@@ -2712,7 +4022,7 @@ function amg_bcycle!(
         end
     end
 
-    if amg.config.cycle == :kcycle && (lvl_idx + 1 < n_levels)
+    if amg.config.cycle == :kcycle && isodd(global_lvl) && (lvl_idx + 1 < n_levels)
         amg_kcycle!(next_lvl.x_buf, next_lvl.b_buf, amg, lvl_idx + 1)
     else
         amg_bcycle!(next_lvl.x_buf, next_lvl.b_buf, amg, lvl_idx + 1)
@@ -2728,8 +4038,15 @@ function amg_bcycle!(
                     x[i] += xc[I]
                 end
             end
+        elseif backend isa CUDABackend
+            CUDA.@cuda threads = 256 blocks = cld(no, 256) amg_prolongate_add_cuda_kernel!(
+                x,
+                next_lvl.x_buf,
+                prolong.agg_id,
+                Int32(no),
+            )
         else
-            amg_prolongate_add_kernel!(backend)(
+            amg_prolongate_add_kernel!(backend, 256)(
                 x,
                 next_lvl.x_buf,
                 prolong.agg_id;
@@ -2745,11 +4062,19 @@ end
 @inline function amg_axpby_dispatch!(backend, y, a, alpha::Float64, b, beta::Float64, no::Int)
     no == 0 && return y
     if backend isa CPU
-        @inbounds for i in 1:no
-            y[i] = alpha * a[i] + beta * b[i]
+        if beta == 0.0
+            @inbounds for i in 1:no
+                y[i] = alpha * a[i]
+            end
+        else
+            @inbounds for i in 1:no
+                y[i] = alpha * a[i] + beta * b[i]
+            end
         end
+    elseif backend isa CUDABackend
+        CUDA.@cuda threads = 256 blocks = cld(no, 256) amg_axpby_cuda_kernel!(y, a, alpha, b, beta, Int32(no))
     else
-        amg_axpby_kernel!(backend)(y, a, alpha, b, beta; ndrange = no)
+        amg_axpby_kernel!(backend, 256)(y, a, alpha, b, beta; ndrange = no)
     end
     return y
 end
@@ -2766,8 +4091,10 @@ function amg_kcycle!(
     backend = KernelAbstractions.get_backend(x)
 
     amg_bcycle!(lvl.c1_buf, b, amg, lvl_idx)
-    apply_amg_matrix!(lvl.v1_buf, lvl.c1_buf, mat; halo = lvl.halo)
-    rho1, alpha1, bb, bv1, v1v1 = amg_reduce5_step1(backend, amg, lvl.c1_buf, lvl.v1_buf, b, no)
+    if lvl.halo !== nothing
+        exchange_halo!(lvl.c1_buf, lvl.halo)
+    end
+    rho1, alpha1, bb, bv1, v1v1 = amg_spmv_reduce5(backend, amg, lvl.v1_buf, lvl.c1_buf, b, mat, no)
 
     if rho1 <= 1.0e-300
         if no > 0
@@ -2786,8 +4113,10 @@ function amg_kcycle!(
     amg_axpby_dispatch!(backend, lvl.t_buf, b, 1.0, lvl.v1_buf, -tau, no)
 
     amg_bcycle!(lvl.c2_buf, lvl.t_buf, amg, lvl_idx)
-    apply_amg_matrix!(lvl.v2_buf, lvl.c2_buf, mat; halo = lvl.halo)
-    gamma, beta, alpha2 = amg_reduce3(backend, amg, lvl.c2_buf, lvl.v1_buf, lvl.v2_buf, lvl.t_buf, no)
+    if lvl.halo !== nothing
+        exchange_halo!(lvl.c2_buf, lvl.halo)
+    end
+    gamma, beta, alpha2 = amg_spmv_reduce3(backend, amg, lvl.v2_buf, lvl.c2_buf, lvl.v1_buf, lvl.t_buf, mat, no)
 
     delta = beta - (gamma * gamma) / rho1
     if delta > 1.0e-30 * max(beta, 1.0e-300)

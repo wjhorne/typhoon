@@ -596,6 +596,17 @@ function make_kokkos_lbvh_view(
     )
 end
 
+@inline function compact_face_order_less(
+    nbr_a::Int32, tag_a::UInt8, nx_a::Float64, ny_a::Float64, nz_a::Float64,
+    nbr_b::Int32, tag_b::UInt8, nx_b::Float64, ny_b::Float64, nz_b::Float64,
+)::Bool
+    nbr_a != nbr_b && return nbr_a < nbr_b
+    tag_a != tag_b && return tag_a < tag_b
+    abs(nx_a - nx_b) > 1.0e-8 && return nx_a < nx_b
+    abs(ny_a - ny_b) > 1.0e-8 && return ny_a < ny_b
+    return nz_a < nz_b
+end
+
 @kernel function reorder_compact_faces_kernel!(
     dst_owner, dst_neighbor, dst_owner_plane, dst_tag,
     dst_area, dst_nx, dst_ny, dst_nz, dst_cx, dst_cy, dst_cz,
@@ -614,20 +625,58 @@ end
             d0 = Int(cell_det_end[c]) - cnt
             for k in 1:cnt
                 src = s0 + k
-                dst = d0 + k
-                dst_owner[dst] = src_owner[src]
-                dst_neighbor[dst] = src_neighbor[src]
-                dst_owner_plane[dst] = src_owner_plane[src]
-                dst_tag[dst] = src_tag[src]
-                dst_area[dst] = src_area[src]
-                dst_nx[dst] = src_nx[src]
-                dst_ny[dst] = src_ny[src]
-                dst_nz[dst] = src_nz[src]
-                dst_cx[dst] = src_cx[src]
-                dst_cy[dst] = src_cy[src]
-                dst_cz[dst] = src_cz[src]
-                dst_plane_d[dst] = src_plane_d[src]
-                dst_inc_counts[dst] = src_inc_counts[src]
+                o_k = src_owner[src]
+                n_k = src_neighbor[src]
+                op_k = src_owner_plane[src]
+                t_k = src_tag[src]
+                a_k = src_area[src]
+                nx_k = src_nx[src]
+                ny_k = src_ny[src]
+                nz_k = src_nz[src]
+                cx_k = src_cx[src]
+                cy_k = src_cy[src]
+                cz_k = src_cz[src]
+                pd_k = src_plane_d[src]
+                ic_k = src_inc_counts[src]
+
+                pos = d0 + k
+                while pos > d0 + 1
+                    prev = pos - 1
+                    if compact_face_order_less(
+                        n_k, t_k, nx_k, ny_k, nz_k,
+                        dst_neighbor[prev], dst_tag[prev], dst_nx[prev], dst_ny[prev], dst_nz[prev],
+                    )
+                        dst_owner[pos] = dst_owner[prev]
+                        dst_neighbor[pos] = dst_neighbor[prev]
+                        dst_owner_plane[pos] = dst_owner_plane[prev]
+                        dst_tag[pos] = dst_tag[prev]
+                        dst_area[pos] = dst_area[prev]
+                        dst_nx[pos] = dst_nx[prev]
+                        dst_ny[pos] = dst_ny[prev]
+                        dst_nz[pos] = dst_nz[prev]
+                        dst_cx[pos] = dst_cx[prev]
+                        dst_cy[pos] = dst_cy[prev]
+                        dst_cz[pos] = dst_cz[prev]
+                        dst_plane_d[pos] = dst_plane_d[prev]
+                        dst_inc_counts[pos] = dst_inc_counts[prev]
+                        pos = prev
+                    else
+                        break
+                    end
+                end
+                dst_owner[pos] = o_k
+                dst_neighbor[pos] = n_k
+                dst_owner_plane[pos] = op_k
+                dst_tag[pos] = t_k
+                dst_area[pos] = a_k
+                dst_nx[pos] = nx_k
+                dst_ny[pos] = ny_k
+                dst_nz[pos] = nz_k
+                dst_cx[pos] = cx_k
+                dst_cy[pos] = cy_k
+                dst_cz[pos] = cz_k
+                dst_plane_d[pos] = pd_k
+                dst_inc_counts[pos] = ic_k
             end
         end
     end

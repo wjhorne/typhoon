@@ -1,5 +1,5 @@
 const PCG_REDUCE_BLOCK_SIZE = 256
-const PCG_REDUCE_MAX_BLOCKS = 256
+const PCG_REDUCE_MAX_BLOCKS = 64
 
 """
     PCGResult
@@ -38,12 +38,12 @@ device/host partial-sum buffers for fused inner-product reductions.
 """
 function PCGWorkspace(backend, n::Integer)
     n32 = Int32(n)
-    r = zeros_device(backend, Float64, n32)
-    z = zeros_device(backend, Float64, n32)
+    r = allocate_device(backend, Float64, n32)
+    z = allocate_device(backend, Float64, n32)
     p = zeros_device(backend, Float64, n32)
-    ap = zeros_device(backend, Float64, n32)
+    ap = allocate_device(backend, Float64, n32)
     red_len = 5 * PCG_REDUCE_MAX_BLOCKS
-    red_dev = zeros_device(backend, Float64, red_len)
+    red_dev = allocate_device(backend, Float64, red_len)
     red_host = zeros(Float64, red_len)
     return PCGWorkspace{typeof(r)}(n32, r, z, p, ap, red_dev, red_host)
 end
@@ -110,6 +110,409 @@ end
 @kernel function pcg_count_active_kernel!(flags, @Const(diag))
     i = Int32(@index(Global))
     @inbounds flags[i] = diag[i] > 0.0 ? Int32(1) : Int32(0)
+end
+
+function pcg_axpy_cuda_kernel!(y, x, alpha::Float64, n::Int32)
+    i = Int32((CUDA.blockIdx().x - Int32(1)) * CUDA.blockDim().x + CUDA.threadIdx().x)
+    if i <= n
+        @inbounds y[i] += alpha * x[i]
+    end
+    return nothing
+end
+
+function pcg_update_xr_cuda_kernel!(x, r, p, ap, alpha::Float64, n::Int32)
+    i = Int32((CUDA.blockIdx().x - Int32(1)) * CUDA.blockDim().x + CUDA.threadIdx().x)
+    if i <= n
+        @inbounds begin
+            x[i] += alpha * p[i]
+            r[i] -= alpha * ap[i]
+        end
+    end
+    return nothing
+end
+
+function pcg_xpay_cuda_kernel!(p, z, beta::Float64, n::Int32)
+    i = Int32((CUDA.blockIdx().x - Int32(1)) * CUDA.blockDim().x + CUDA.threadIdx().x)
+    if i <= n
+        @inbounds p[i] = z[i] + beta * p[i]
+    end
+    return nothing
+end
+
+function pcg_xpay_zero_mean_cuda_kernel!(p, z, diag, z_mean::Float64, beta::Float64, n::Int32)
+    i = Int32((CUDA.blockIdx().x - Int32(1)) * CUDA.blockDim().x + CUDA.threadIdx().x)
+    if i <= n
+        @inbounds begin
+            zi = diag[i] > 0.0 ? (z[i] - z_mean) : 0.0
+            p[i] = zi + beta * p[i]
+        end
+    end
+    return nothing
+end
+
+function pcg_subtract_active_mean_cuda_kernel!(v, diag, mean_val::Float64, n::Int32)
+    i = Int32((CUDA.blockIdx().x - Int32(1)) * CUDA.blockDim().x + CUDA.threadIdx().x)
+    if i <= n
+        @inbounds begin
+            if diag[i] > 0.0
+                v[i] -= mean_val
+            else
+                v[i] = 0.0
+            end
+        end
+    end
+    return nothing
+end
+
+function pcg_reduce_pap_pr_cuda_kernel!(
+    red_out,
+    p,
+    ap,
+    r,
+    diag,
+    n::Int32,
+    n_groups::Int32,
+    use_zero_mean::Bool,
+)
+    tid = Int32(CUDA.threadIdx().x)
+    bid = Int32(CUDA.blockIdx().x)
+    s_pap = CUDA.CuStaticSharedArray(Float64, PCG_REDUCE_BLOCK_SIZE)
+    s_pr = CUDA.CuStaticSharedArray(Float64, PCG_REDUCE_BLOCK_SIZE)
+    s_ap = CUDA.CuStaticSharedArray(Float64, PCG_REDUCE_BLOCK_SIZE)
+
+    l_pap = 0.0
+    l_pr = 0.0
+    l_ap = 0.0
+    stride = n_groups * Int32(PCG_REDUCE_BLOCK_SIZE)
+    idx = (bid - Int32(1)) * Int32(PCG_REDUCE_BLOCK_SIZE) + tid
+    @inbounds while idx <= n
+        pi = p[idx]
+        api = ap[idx]
+        l_pap += pi * api
+        l_pr += pi * r[idx]
+        if use_zero_mean && diag[idx] > 0.0
+            l_ap += api
+        end
+        idx += stride
+    end
+
+    @inbounds begin
+        s_pap[tid] = l_pap
+        s_pr[tid] = l_pr
+        s_ap[tid] = l_ap
+    end
+    CUDA.sync_threads()
+
+    off = Int32(PCG_REDUCE_BLOCK_SIZE ÷ 2)
+    while off >= Int32(1)
+        if tid <= off
+            @inbounds begin
+                s_pap[tid] += s_pap[tid + off]
+                s_pr[tid] += s_pr[tid + off]
+                s_ap[tid] += s_ap[tid + off]
+            end
+        end
+        CUDA.sync_threads()
+        off >>= 1
+    end
+
+    if tid == Int32(1)
+        base = (bid - Int32(1)) * Int32(3)
+        @inbounds begin
+            red_out[base + Int32(1)] = s_pap[1]
+            red_out[base + Int32(2)] = s_pr[1]
+            red_out[base + Int32(3)] = s_ap[1]
+        end
+    end
+    return nothing
+end
+
+function pcg_reduce_rr_sumr_cuda_kernel!(
+    red_out,
+    r,
+    diag,
+    n::Int32,
+    n_groups::Int32,
+    use_zero_mean::Bool,
+)
+    tid = Int32(CUDA.threadIdx().x)
+    bid = Int32(CUDA.blockIdx().x)
+    s_rr = CUDA.CuStaticSharedArray(Float64, PCG_REDUCE_BLOCK_SIZE)
+    s_r = CUDA.CuStaticSharedArray(Float64, PCG_REDUCE_BLOCK_SIZE)
+    s_act = CUDA.CuStaticSharedArray(Float64, PCG_REDUCE_BLOCK_SIZE)
+
+    l_rr = 0.0
+    l_r = 0.0
+    l_act = 0.0
+    stride = n_groups * Int32(PCG_REDUCE_BLOCK_SIZE)
+    idx = (bid - Int32(1)) * Int32(PCG_REDUCE_BLOCK_SIZE) + tid
+    @inbounds while idx <= n
+        ri = r[idx]
+        l_rr += ri * ri
+        if use_zero_mean && diag[idx] > 0.0
+            l_r += ri
+            l_act += 1.0
+        end
+        idx += stride
+    end
+
+    @inbounds begin
+        s_rr[tid] = l_rr
+        s_r[tid] = l_r
+        s_act[tid] = l_act
+    end
+    CUDA.sync_threads()
+
+    off = Int32(PCG_REDUCE_BLOCK_SIZE ÷ 2)
+    while off >= Int32(1)
+        if tid <= off
+            @inbounds begin
+                s_rr[tid] += s_rr[tid + off]
+                s_r[tid] += s_r[tid + off]
+                s_act[tid] += s_act[tid + off]
+            end
+        end
+        CUDA.sync_threads()
+        off >>= 1
+    end
+
+    if tid == Int32(1)
+        base = (bid - Int32(1)) * Int32(3)
+        @inbounds begin
+            red_out[base + Int32(1)] = s_rr[1]
+            red_out[base + Int32(2)] = s_r[1]
+            red_out[base + Int32(3)] = s_act[1]
+        end
+    end
+    return nothing
+end
+
+function pcg_jacobi_fused_reduce_cuda_kernel!(
+    z,
+    red_out,
+    r,
+    diag,
+    n::Int32,
+    n_groups::Int32,
+    use_zero_mean::Bool,
+)
+    tid = Int32(CUDA.threadIdx().x)
+    bid = Int32(CUDA.blockIdx().x)
+    s_rr = CUDA.CuStaticSharedArray(Float64, PCG_REDUCE_BLOCK_SIZE)
+    s_rz = CUDA.CuStaticSharedArray(Float64, PCG_REDUCE_BLOCK_SIZE)
+    s_z = CUDA.CuStaticSharedArray(Float64, PCG_REDUCE_BLOCK_SIZE)
+    s_r = CUDA.CuStaticSharedArray(Float64, PCG_REDUCE_BLOCK_SIZE)
+
+    l_rr = 0.0
+    l_rz = 0.0
+    l_z = 0.0
+    l_r = 0.0
+    stride = n_groups * Int32(PCG_REDUCE_BLOCK_SIZE)
+    idx = (bid - Int32(1)) * Int32(PCG_REDUCE_BLOCK_SIZE) + tid
+    @inbounds while idx <= n
+        ri = r[idx]
+        di = diag[idx]
+        zi = di > 0.0 ? (ri / di) : 0.0
+        z[idx] = zi
+        l_rr += ri * ri
+        l_rz += ri * zi
+        if use_zero_mean && di > 0.0
+            l_z += zi
+            l_r += ri
+        end
+        idx += stride
+    end
+
+    @inbounds begin
+        s_rr[tid] = l_rr
+        s_rz[tid] = l_rz
+        s_z[tid] = l_z
+        s_r[tid] = l_r
+    end
+    CUDA.sync_threads()
+
+    off = Int32(PCG_REDUCE_BLOCK_SIZE ÷ 2)
+    while off >= Int32(1)
+        if tid <= off
+            @inbounds begin
+                s_rr[tid] += s_rr[tid + off]
+                s_rz[tid] += s_rz[tid + off]
+                s_z[tid] += s_z[tid + off]
+                s_r[tid] += s_r[tid + off]
+            end
+        end
+        CUDA.sync_threads()
+        off >>= 1
+    end
+
+    if tid == Int32(1)
+        base = (bid - Int32(1)) * Int32(4)
+        @inbounds begin
+            red_out[base + Int32(1)] = s_rr[1]
+            red_out[base + Int32(2)] = s_rz[1]
+            red_out[base + Int32(3)] = s_z[1]
+            red_out[base + Int32(4)] = s_r[1]
+        end
+    end
+    return nothing
+end
+
+function pcg_reduce_rr_rz_zap_sumz_sumr_cuda_kernel!(
+    red_out,
+    r,
+    z,
+    ap,
+    diag,
+    n::Int32,
+    n_groups::Int32,
+    use_ap::Bool,
+    use_zero_mean::Bool,
+)
+    tid = Int32(CUDA.threadIdx().x)
+    bid = Int32(CUDA.blockIdx().x)
+    s_rr = CUDA.CuStaticSharedArray(Float64, PCG_REDUCE_BLOCK_SIZE)
+    s_rz = CUDA.CuStaticSharedArray(Float64, PCG_REDUCE_BLOCK_SIZE)
+    s_zap = CUDA.CuStaticSharedArray(Float64, PCG_REDUCE_BLOCK_SIZE)
+    s_z = CUDA.CuStaticSharedArray(Float64, PCG_REDUCE_BLOCK_SIZE)
+    s_r = CUDA.CuStaticSharedArray(Float64, PCG_REDUCE_BLOCK_SIZE)
+
+    l_rr = 0.0
+    l_rz = 0.0
+    l_zap = 0.0
+    l_z = 0.0
+    l_r = 0.0
+    stride = n_groups * Int32(PCG_REDUCE_BLOCK_SIZE)
+    idx = (bid - Int32(1)) * Int32(PCG_REDUCE_BLOCK_SIZE) + tid
+    @inbounds while idx <= n
+        ri = r[idx]
+        zi = z[idx]
+        di = diag[idx]
+        if use_zero_mean && di <= 0.0
+            zi = 0.0
+        end
+        l_rr += ri * ri
+        l_rz += ri * zi
+        if use_ap
+            l_zap += zi * ap[idx]
+        end
+        if use_zero_mean && di > 0.0
+            l_z += zi
+            l_r += ri
+        end
+        idx += stride
+    end
+
+    @inbounds begin
+        s_rr[tid] = l_rr
+        s_rz[tid] = l_rz
+        s_zap[tid] = l_zap
+        s_z[tid] = l_z
+        s_r[tid] = l_r
+    end
+    CUDA.sync_threads()
+
+    off = Int32(PCG_REDUCE_BLOCK_SIZE ÷ 2)
+    while off >= Int32(1)
+        if tid <= off
+            @inbounds begin
+                s_rr[tid] += s_rr[tid + off]
+                s_rz[tid] += s_rz[tid + off]
+                s_zap[tid] += s_zap[tid + off]
+                s_z[tid] += s_z[tid + off]
+                s_r[tid] += s_r[tid + off]
+            end
+        end
+        CUDA.sync_threads()
+        off >>= 1
+    end
+
+    if tid == Int32(1)
+        base = (bid - Int32(1)) * Int32(5)
+        @inbounds begin
+            red_out[base + Int32(1)] = s_rr[1]
+            red_out[base + Int32(2)] = s_rz[1]
+            red_out[base + Int32(3)] = s_zap[1]
+            red_out[base + Int32(4)] = s_z[1]
+            red_out[base + Int32(5)] = s_r[1]
+        end
+    end
+    return nothing
+end
+
+@inline function pcg_dispatch_axpy!(backend, y, x, alpha::Float64, n::Int)
+    n <= 0 && return nothing
+    if backend isa CPU
+        @inbounds for i in 1:n
+            y[i] += alpha * x[i]
+        end
+    elseif backend isa CUDABackend
+        CUDA.@cuda threads = 256 blocks = cld(n, 256) pcg_axpy_cuda_kernel!(y, x, alpha, Int32(n))
+    else
+        pcg_axpy_kernel!(backend, 256)(y, x, alpha; ndrange = n)
+    end
+    return nothing
+end
+
+@inline function pcg_dispatch_update_xr!(backend, x, r, p, ap, alpha::Float64, n::Int)
+    n <= 0 && return nothing
+    if backend isa CPU
+        @inbounds for i in 1:n
+            x[i] += alpha * p[i]
+            r[i] -= alpha * ap[i]
+        end
+    elseif backend isa CUDABackend
+        CUDA.@cuda threads = 256 blocks = cld(n, 256) pcg_update_xr_cuda_kernel!(x, r, p, ap, alpha, Int32(n))
+    else
+        pcg_update_xr_kernel!(backend, 256)(x, r, p, ap, alpha; ndrange = n)
+    end
+    return nothing
+end
+
+@inline function pcg_dispatch_xpay!(backend, p, z, beta::Float64, n::Int)
+    n <= 0 && return nothing
+    if backend isa CPU
+        @inbounds for i in 1:n
+            p[i] = z[i] + beta * p[i]
+        end
+    elseif backend isa CUDABackend
+        CUDA.@cuda threads = 256 blocks = cld(n, 256) pcg_xpay_cuda_kernel!(p, z, beta, Int32(n))
+    else
+        pcg_xpay_kernel!(backend, 256)(p, z, beta; ndrange = n)
+    end
+    return nothing
+end
+
+@inline function pcg_dispatch_xpay_zero_mean!(backend, p, z, diag, z_mean::Float64, beta::Float64, n::Int)
+    n <= 0 && return nothing
+    if backend isa CPU
+        @inbounds for i in 1:n
+            zi = diag[i] > 0.0 ? (z[i] - z_mean) : 0.0
+            p[i] = zi + beta * p[i]
+        end
+    elseif backend isa CUDABackend
+        CUDA.@cuda threads = 256 blocks = cld(n, 256) pcg_xpay_zero_mean_cuda_kernel!(p, z, diag, z_mean, beta, Int32(n))
+    else
+        pcg_xpay_zero_mean_kernel!(backend, 256)(p, z, diag, z_mean, beta; ndrange = n)
+    end
+    return nothing
+end
+
+@inline function pcg_dispatch_subtract_active_mean!(backend, v, diag, mean_val::Float64, n::Int)
+    n <= 0 && return nothing
+    if backend isa CPU
+        @inbounds for i in 1:n
+            if diag[i] > 0.0
+                v[i] -= mean_val
+            else
+                v[i] = 0.0
+            end
+        end
+    elseif backend isa CUDABackend
+        CUDA.@cuda threads = 256 blocks = cld(n, 256) pcg_subtract_active_mean_cuda_kernel!(v, diag, mean_val, Int32(n))
+    else
+        pcg_subtract_active_mean_kernel!(backend, 256)(v, diag, mean_val; ndrange = n)
+    end
+    return nothing
 end
 
 @kernel function pcg_reduce_pap_pr_kernel!(
@@ -186,9 +589,11 @@ end
     bid = Int32(@index(Group))
     s_rr = @localmem Float64 (PCG_REDUCE_BLOCK_SIZE,)
     s_r = @localmem Float64 (PCG_REDUCE_BLOCK_SIZE,)
+    s_act = @localmem Float64 (PCG_REDUCE_BLOCK_SIZE,)
 
     l_rr = 0.0
     l_r = 0.0
+    l_act = 0.0
     stride = n_groups * Int32(PCG_REDUCE_BLOCK_SIZE)
     idx = (bid - Int32(1)) * Int32(PCG_REDUCE_BLOCK_SIZE) + tid
     @inbounds while idx <= n
@@ -196,6 +601,7 @@ end
         l_rr += ri * ri
         if use_zero_mean && diag[idx] > 0.0
             l_r += ri
+            l_act += 1.0
         end
         idx += stride
     end
@@ -203,6 +609,7 @@ end
     @inbounds begin
         s_rr[tid] = l_rr
         s_r[tid] = l_r
+        s_act[tid] = l_act
     end
     @synchronize()
 
@@ -212,6 +619,7 @@ end
             @inbounds begin
                 s_rr[tid] += s_rr[tid + off]
                 s_r[tid] += s_r[tid + off]
+                s_act[tid] += s_act[tid + off]
             end
         end
         @synchronize()
@@ -219,10 +627,11 @@ end
     end
 
     if tid == Int32(1)
-        base = (bid - Int32(1)) * Int32(2)
+        base = (bid - Int32(1)) * Int32(3)
         @inbounds begin
             red_out[base + Int32(1)] = s_rr[1]
             red_out[base + Int32(2)] = s_r[1]
+            red_out[base + Int32(3)] = s_act[1]
         end
     end
 end
@@ -296,7 +705,7 @@ end
     end
 end
 
-@kernel function pcg_reduce_rz_zap_sumz_kernel!(
+@kernel function pcg_reduce_rr_rz_zap_sumz_sumr_kernel!(
     red_out,
     @Const(r),
     @Const(z),
@@ -309,35 +718,44 @@ end
 )
     tid = Int32(@index(Local))
     bid = Int32(@index(Group))
+    s_rr = @localmem Float64 (PCG_REDUCE_BLOCK_SIZE,)
     s_rz = @localmem Float64 (PCG_REDUCE_BLOCK_SIZE,)
     s_zap = @localmem Float64 (PCG_REDUCE_BLOCK_SIZE,)
     s_z = @localmem Float64 (PCG_REDUCE_BLOCK_SIZE,)
+    s_r = @localmem Float64 (PCG_REDUCE_BLOCK_SIZE,)
 
+    l_rr = 0.0
     l_rz = 0.0
     l_zap = 0.0
     l_z = 0.0
+    l_r = 0.0
     stride = n_groups * Int32(PCG_REDUCE_BLOCK_SIZE)
     idx = (bid - Int32(1)) * Int32(PCG_REDUCE_BLOCK_SIZE) + tid
     @inbounds while idx <= n
+        ri = r[idx]
         zi = z[idx]
         di = diag[idx]
         if use_zero_mean && di <= 0.0
             zi = 0.0
         end
-        l_rz += r[idx] * zi
+        l_rr += ri * ri
+        l_rz += ri * zi
         if use_ap
             l_zap += zi * ap[idx]
         end
         if use_zero_mean && di > 0.0
             l_z += zi
+            l_r += ri
         end
         idx += stride
     end
 
     @inbounds begin
+        s_rr[tid] = l_rr
         s_rz[tid] = l_rz
         s_zap[tid] = l_zap
         s_z[tid] = l_z
+        s_r[tid] = l_r
     end
     @synchronize()
 
@@ -345,9 +763,11 @@ end
     while off >= Int32(1)
         if tid <= off
             @inbounds begin
+                s_rr[tid] += s_rr[tid + off]
                 s_rz[tid] += s_rz[tid + off]
                 s_zap[tid] += s_zap[tid + off]
                 s_z[tid] += s_z[tid + off]
+                s_r[tid] += s_r[tid + off]
             end
         end
         @synchronize()
@@ -355,11 +775,13 @@ end
     end
 
     if tid == Int32(1)
-        base = (bid - Int32(1)) * Int32(3)
+        base = (bid - Int32(1)) * Int32(5)
         @inbounds begin
-            red_out[base + Int32(1)] = s_rz[1]
-            red_out[base + Int32(2)] = s_zap[1]
-            red_out[base + Int32(3)] = s_z[1]
+            red_out[base + Int32(1)] = s_rr[1]
+            red_out[base + Int32(2)] = s_rz[1]
+            red_out[base + Int32(3)] = s_zap[1]
+            red_out[base + Int32(4)] = s_z[1]
+            red_out[base + Int32(5)] = s_r[1]
         end
     end
 end
@@ -402,17 +824,30 @@ function pcg_local_reduce_pap_pr(
         return (s_pap, s_pr, s_ap)
     end
     n_groups = min(cld(n, PCG_REDUCE_BLOCK_SIZE), PCG_REDUCE_MAX_BLOCKS)
-    pcg_reduce_pap_pr_kernel!(backend, PCG_REDUCE_BLOCK_SIZE)(
-        ws.red_dev,
-        p,
-        ap,
-        r,
-        diag,
-        Int32(n),
-        Int32(n_groups),
-        use_zero_mean;
-        ndrange = n_groups * PCG_REDUCE_BLOCK_SIZE,
-    )
+    if backend isa CUDABackend
+        CUDA.@cuda threads = PCG_REDUCE_BLOCK_SIZE blocks = n_groups pcg_reduce_pap_pr_cuda_kernel!(
+            ws.red_dev,
+            p,
+            ap,
+            r,
+            diag,
+            Int32(n),
+            Int32(n_groups),
+            use_zero_mean,
+        )
+    else
+        pcg_reduce_pap_pr_kernel!(backend, PCG_REDUCE_BLOCK_SIZE)(
+            ws.red_dev,
+            p,
+            ap,
+            r,
+            diag,
+            Int32(n),
+            Int32(n_groups),
+            use_zero_mean;
+            ndrange = n_groups * PCG_REDUCE_BLOCK_SIZE,
+        )
+    end
     n_vals = 3 * n_groups
     copyto!(ws.red_host, 1, ws.red_dev, 1, n_vals)
     s_pap = 0.0
@@ -436,40 +871,55 @@ function pcg_local_reduce_rr_sumr(
     use_zero_mean::Bool,
 )
     if n <= 0
-        return (0.0, 0.0)
+        return (0.0, 0.0, 0.0)
     end
     if backend isa CPU
         s_rr = 0.0
         s_r = 0.0
+        s_act = 0.0
         @inbounds for i in 1:n
             ri = r[i]
             s_rr += ri * ri
             if use_zero_mean && diag[i] > 0.0
                 s_r += ri
+                s_act += 1.0
             end
         end
-        return (s_rr, s_r)
+        return (s_rr, s_r, s_act)
     end
     n_groups = min(cld(n, PCG_REDUCE_BLOCK_SIZE), PCG_REDUCE_MAX_BLOCKS)
-    pcg_reduce_rr_sumr_kernel!(backend, PCG_REDUCE_BLOCK_SIZE)(
-        ws.red_dev,
-        r,
-        diag,
-        Int32(n),
-        Int32(n_groups),
-        use_zero_mean;
-        ndrange = n_groups * PCG_REDUCE_BLOCK_SIZE,
-    )
-    n_vals = 2 * n_groups
+    if backend isa CUDABackend
+        CUDA.@cuda threads = PCG_REDUCE_BLOCK_SIZE blocks = n_groups pcg_reduce_rr_sumr_cuda_kernel!(
+            ws.red_dev,
+            r,
+            diag,
+            Int32(n),
+            Int32(n_groups),
+            use_zero_mean,
+        )
+    else
+        pcg_reduce_rr_sumr_kernel!(backend, PCG_REDUCE_BLOCK_SIZE)(
+            ws.red_dev,
+            r,
+            diag,
+            Int32(n),
+            Int32(n_groups),
+            use_zero_mean;
+            ndrange = n_groups * PCG_REDUCE_BLOCK_SIZE,
+        )
+    end
+    n_vals = 3 * n_groups
     copyto!(ws.red_host, 1, ws.red_dev, 1, n_vals)
     s_rr = 0.0
     s_r = 0.0
+    s_act = 0.0
     @inbounds for g in 0:(n_groups - 1)
-        base = 2 * g
+        base = 3 * g
         s_rr += ws.red_host[base + 1]
         s_r += ws.red_host[base + 2]
+        s_act += ws.red_host[base + 3]
     end
-    return (s_rr, s_r)
+    return (s_rr, s_r, s_act)
 end
 
 function pcg_local_jacobi_fused_reduce!(
@@ -504,16 +954,28 @@ function pcg_local_jacobi_fused_reduce!(
         return (s_rr, s_rz, s_z, s_r)
     end
     n_groups = min(cld(n, PCG_REDUCE_BLOCK_SIZE), PCG_REDUCE_MAX_BLOCKS)
-    pcg_jacobi_fused_reduce_kernel!(backend, PCG_REDUCE_BLOCK_SIZE)(
-        z,
-        ws.red_dev,
-        r,
-        diag,
-        Int32(n),
-        Int32(n_groups),
-        use_zero_mean;
-        ndrange = n_groups * PCG_REDUCE_BLOCK_SIZE,
-    )
+    if backend isa CUDABackend
+        CUDA.@cuda threads = PCG_REDUCE_BLOCK_SIZE blocks = n_groups pcg_jacobi_fused_reduce_cuda_kernel!(
+            z,
+            ws.red_dev,
+            r,
+            diag,
+            Int32(n),
+            Int32(n_groups),
+            use_zero_mean,
+        )
+    else
+        pcg_jacobi_fused_reduce_kernel!(backend, PCG_REDUCE_BLOCK_SIZE)(
+            z,
+            ws.red_dev,
+            r,
+            diag,
+            Int32(n),
+            Int32(n_groups),
+            use_zero_mean;
+            ndrange = n_groups * PCG_REDUCE_BLOCK_SIZE,
+        )
+    end
     n_vals = 4 * n_groups
     copyto!(ws.red_host, 1, ws.red_dev, 1, n_vals)
     s_rr = 0.0
@@ -530,7 +992,7 @@ function pcg_local_jacobi_fused_reduce!(
     return (s_rr, s_rz, s_z, s_r)
 end
 
-function pcg_local_reduce_rz_zap_sumz(
+function pcg_local_reduce_rr_rz_zap_sumz_sumr(
     backend,
     ws::PCGWorkspace,
     r::AbstractVector{Float64},
@@ -542,53 +1004,76 @@ function pcg_local_reduce_rz_zap_sumz(
     use_zero_mean::Bool,
 )
     if n <= 0
-        return (0.0, 0.0, 0.0)
+        return (0.0, 0.0, 0.0, 0.0, 0.0)
     end
     if backend isa CPU
+        s_rr = 0.0
         s_rz = 0.0
         s_zap = 0.0
         s_z = 0.0
+        s_r = 0.0
         @inbounds for i in 1:n
+            ri = r[i]
             zi = z[i]
             di = diag[i]
             if use_zero_mean && di <= 0.0
                 zi = 0.0
             end
-            s_rz += r[i] * zi
+            s_rr += ri * ri
+            s_rz += ri * zi
             if use_ap
                 s_zap += zi * ap[i]
             end
             if use_zero_mean && di > 0.0
                 s_z += zi
+                s_r += ri
             end
         end
-        return (s_rz, s_zap, s_z)
+        return (s_rr, s_rz, s_zap, s_z, s_r)
     end
     n_groups = min(cld(n, PCG_REDUCE_BLOCK_SIZE), PCG_REDUCE_MAX_BLOCKS)
-    pcg_reduce_rz_zap_sumz_kernel!(backend, PCG_REDUCE_BLOCK_SIZE)(
-        ws.red_dev,
-        r,
-        z,
-        ap,
-        diag,
-        Int32(n),
-        Int32(n_groups),
-        use_ap,
-        use_zero_mean;
-        ndrange = n_groups * PCG_REDUCE_BLOCK_SIZE,
-    )
-    n_vals = 3 * n_groups
+    if backend isa CUDABackend
+        CUDA.@cuda threads = PCG_REDUCE_BLOCK_SIZE blocks = n_groups pcg_reduce_rr_rz_zap_sumz_sumr_cuda_kernel!(
+            ws.red_dev,
+            r,
+            z,
+            ap,
+            diag,
+            Int32(n),
+            Int32(n_groups),
+            use_ap,
+            use_zero_mean,
+        )
+    else
+        pcg_reduce_rr_rz_zap_sumz_sumr_kernel!(backend, PCG_REDUCE_BLOCK_SIZE)(
+            ws.red_dev,
+            r,
+            z,
+            ap,
+            diag,
+            Int32(n),
+            Int32(n_groups),
+            use_ap,
+            use_zero_mean;
+            ndrange = n_groups * PCG_REDUCE_BLOCK_SIZE,
+        )
+    end
+    n_vals = 5 * n_groups
     copyto!(ws.red_host, 1, ws.red_dev, 1, n_vals)
+    s_rr = 0.0
     s_rz = 0.0
     s_zap = 0.0
     s_z = 0.0
+    s_r = 0.0
     @inbounds for g in 0:(n_groups - 1)
-        base = 3 * g
-        s_rz += ws.red_host[base + 1]
-        s_zap += ws.red_host[base + 2]
-        s_z += ws.red_host[base + 3]
+        base = 5 * g
+        s_rr += ws.red_host[base + 1]
+        s_rz += ws.red_host[base + 2]
+        s_zap += ws.red_host[base + 3]
+        s_z += ws.red_host[base + 4]
+        s_r += ws.red_host[base + 5]
     end
-    return (s_rz, s_zap, s_z)
+    return (s_rr, s_rz, s_zap, s_z, s_r)
 end
 
 @inline function project_active_zero_mean!(
@@ -601,7 +1086,7 @@ end
         return nothing
     end
     mean_val = Float64(sum(v)) / Float64(n_active)
-    pcg_subtract_active_mean_kernel!(backend)(v, diag, mean_val; ndrange = length(v))
+    pcg_dispatch_subtract_active_mean!(backend, v, diag, mean_val, length(v))
     return nothing
 end
 
@@ -630,7 +1115,7 @@ end
     glob_sum = comm === nothing ? loc_sum : Float64(MPI.Allreduce(loc_sum, MPI.SUM, comm))
     mean_val = glob_sum / Float64(n_active_global)
     if n_owned > 0
-        pcg_subtract_active_mean_kernel!(backend)(v, diag, mean_val; ndrange = n_owned)
+        pcg_dispatch_subtract_active_mean!(backend, v, diag, mean_val, n_owned)
     end
     return nothing
 end
@@ -659,28 +1144,32 @@ function _solve_pcg_core!(
     backend = KernelAbstractions.get_backend(x)
     has_exchange = exchange_p! !== nothing
 
-    n_active_global = global_n
-    if zero_mean
-        loc_active = 0
-        if n_owned > 0
-            active_flags = allocate_device(backend, Int32, n_owned)
-            pcg_count_active_kernel!(backend)(active_flags, diag; ndrange = n_owned)
-            loc_active = Int(sum(active_flags))
-            free_device_array!(active_flags)
-        end
-        n_active_global = comm === nothing ? loc_active : Int(MPI.Allreduce(loc_active, MPI.SUM, comm))
-    end
-
     if n_owned > 0
         copyto!(ws.r, 1, b, 1, n_owned)
     end
-    if zero_mean
-        distributed_project_active_zero_mean!(backend, ws.r, diag, n_owned, n_active_global, comm)
-    end
-    rr_b, sum_r_b = pcg_allreduce_tuple(
+    rr_raw, sum_r_raw, n_act_f = pcg_allreduce_tuple(
         pcg_local_reduce_rr_sumr(backend, ws, ws.r, diag, n_owned, zero_mean),
         comm,
     )
+    n_active_global = zero_mean ? round(Int, n_act_f) : global_n
+    rr_b = rr_raw
+    sum_r_b = sum_r_raw
+    if zero_mean && n_active_global > 0
+        mean_r = sum_r_raw / Float64(n_active_global)
+        if n_owned > 0 && mean_r != 0.0
+            pcg_dispatch_subtract_active_mean!(backend, ws.r, diag, mean_r, n_owned)
+        end
+        rr_est = rr_raw - sum_r_raw * mean_r
+        if rr_raw > 0.0 && rr_est < 1.0e-4 * rr_raw
+            rr_b, sum_r_b, _ = pcg_allreduce_tuple(
+                pcg_local_reduce_rr_sumr(backend, ws, ws.r, diag, n_owned, true),
+                comm,
+            )
+        else
+            rr_b = max(0.0, rr_est)
+            sum_r_b = 0.0
+        end
+    end
     b_norm = sqrt(max(0.0, rr_b))
 
     if warm_start
@@ -692,12 +1181,12 @@ function _solve_pcg_core!(
         end
         apply_A!(ws.ap, x)
         if n_owned > 0
-            pcg_axpy_kernel!(backend)(ws.r, ws.ap, -1.0; ndrange = n_owned)
+            pcg_dispatch_axpy!(backend, ws.r, ws.ap, -1.0, n_owned)
         end
         if zero_mean
             distributed_project_active_zero_mean!(backend, ws.r, diag, n_owned, n_active_global, comm)
         end
-        rr0, sum_r = pcg_allreduce_tuple(
+        rr0, sum_r, _ = pcg_allreduce_tuple(
             pcg_local_reduce_rr_sumr(backend, ws, ws.r, diag, n_owned, zero_mean),
             comm,
         )
@@ -725,8 +1214,8 @@ function _solve_pcg_core!(
         )
     else
         preconditioner(ws.z, ws.r)
-        rz_raw, _, sum_z = pcg_allreduce_tuple(
-            pcg_local_reduce_rz_zap_sumz(backend, ws, ws.r, ws.z, ws.ap, diag, n_owned, false, zero_mean),
+        _, rz_raw, _, sum_z, _ = pcg_allreduce_tuple(
+            pcg_local_reduce_rr_rz_zap_sumz_sumr(backend, ws, ws.r, ws.z, ws.ap, diag, n_owned, false, zero_mean),
             comm,
         )
     end
@@ -735,7 +1224,7 @@ function _solve_pcg_core!(
     rz = zero_mean ? (rz_raw - z_mean * sum_r) : rz_raw
     if n_owned > 0
         if zero_mean
-            pcg_xpay_zero_mean_kernel!(backend)(ws.p, ws.z, diag, z_mean, 0.0; ndrange = n_owned)
+            pcg_dispatch_xpay_zero_mean!(backend, ws.p, ws.z, diag, z_mean, 0.0, n_owned)
         else
             copyto!(ws.p, 1, ws.z, 1, n_owned)
         end
@@ -768,7 +1257,7 @@ function _solve_pcg_core!(
 
         alpha = flexible ? (pr / pAp) : (rz / pAp)
         if n_owned > 0
-            pcg_update_xr_kernel!(backend)(x, ws.r, ws.p, ws.ap, alpha; ndrange = n_owned)
+            pcg_dispatch_update_xr!(backend, x, ws.r, ws.p, ws.ap, alpha, n_owned)
         end
 
         if zero_mean && (iter % Int32(32) == Int32(0))
@@ -799,15 +1288,16 @@ function _solve_pcg_core!(
             beta = rz_new / rz
             if n_owned > 0
                 if zero_mean
-                    pcg_xpay_zero_mean_kernel!(backend)(ws.p, ws.z, diag, z_mean_new, beta; ndrange = n_owned)
+                    pcg_dispatch_xpay_zero_mean!(backend, ws.p, ws.z, diag, z_mean_new, beta, n_owned)
                 else
-                    pcg_xpay_kernel!(backend)(ws.p, ws.z, beta; ndrange = n_owned)
+                    pcg_dispatch_xpay!(backend, ws.p, ws.z, beta, n_owned)
                 end
             end
             rz = rz_new
         else
-            rr_new, sum_r_new = pcg_allreduce_tuple(
-                pcg_local_reduce_rr_sumr(backend, ws, ws.r, diag, n_owned, zero_mean),
+            preconditioner(ws.z, ws.r)
+            rr_new, rz_raw_new, zap_raw, sum_z_new, sum_r_new = pcg_allreduce_tuple(
+                pcg_local_reduce_rr_rz_zap_sumz_sumr(backend, ws, ws.r, ws.z, ws.ap, diag, n_owned, flexible, zero_mean),
                 comm,
             )
             r_norm = sqrt(max(0.0, rr_new))
@@ -822,11 +1312,6 @@ function _solve_pcg_core!(
                 return PCGResult(true, iters_done, r_norm0, r_norm, rel)
             end
 
-            preconditioner(ws.z, ws.r)
-            rz_raw_new, zap_raw, sum_z_new = pcg_allreduce_tuple(
-                pcg_local_reduce_rz_zap_sumz(backend, ws, ws.r, ws.z, ws.ap, diag, n_owned, flexible, zero_mean),
-                comm,
-            )
             z_mean_new = (zero_mean && n_active_global > 0) ? (sum_z_new / Float64(n_active_global)) : 0.0
             rz_new = zero_mean ? (rz_raw_new - z_mean_new * sum_r_new) : rz_raw_new
             if rz_new <= 0.0
@@ -841,9 +1326,9 @@ function _solve_pcg_core!(
             end
             if n_owned > 0
                 if zero_mean
-                    pcg_xpay_zero_mean_kernel!(backend)(ws.p, ws.z, diag, z_mean_new, beta; ndrange = n_owned)
+                    pcg_dispatch_xpay_zero_mean!(backend, ws.p, ws.z, diag, z_mean_new, beta, n_owned)
                 else
-                    pcg_xpay_kernel!(backend)(ws.p, ws.z, beta; ndrange = n_owned)
+                    pcg_dispatch_xpay!(backend, ws.p, ws.z, beta, n_owned)
                 end
             end
             rz = rz_new

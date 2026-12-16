@@ -1349,6 +1349,127 @@ end
     @inbounds p_ref[c] = 0.5 * (p0[c] + p1[c])
 end
 
+@kernel function imex_reduce_face_stats_kernel!(
+    red_out,
+    @Const(theta),
+    @Const(face_active_mask),
+    @Const(psi_shock),
+    @Const(face_cfl_a),
+    n_faces::Int32,
+    n_groups::Int32,
+)
+    tid = Int32(@index(Local))
+    bid = Int32(@index(Group))
+    s_mth = @localmem Float64 (PCG_REDUCE_BLOCK_SIZE,)
+    s_mcfl = @localmem Float64 (PCG_REDUCE_BLOCK_SIZE,)
+    s_sth = @localmem Float64 (PCG_REDUCE_BLOCK_SIZE,)
+    s_sact = @localmem Float64 (PCG_REDUCE_BLOCK_SIZE,)
+    s_mpsi = @localmem Float64 (PCG_REDUCE_BLOCK_SIZE,)
+
+    l_mth = 0.0
+    l_mcfl = 0.0
+    l_sth = 0.0
+    l_sact = 0.0
+    l_mpsi = 0.0
+    stride = n_groups * Int32(PCG_REDUCE_BLOCK_SIZE)
+    idx = (bid - Int32(1)) * Int32(PCG_REDUCE_BLOCK_SIZE) + tid
+    @inbounds while idx <= n_faces
+        th = theta[idx]
+        cf = face_cfl_a[idx]
+        ps = psi_shock[idx]
+        l_mth = max(l_mth, th)
+        l_mcfl = max(l_mcfl, cf)
+        l_sth += th
+        l_sact += Float64(face_active_mask[idx])
+        l_mpsi = max(l_mpsi, ps)
+        idx += stride
+    end
+
+    @inbounds begin
+        s_mth[tid] = l_mth
+        s_mcfl[tid] = l_mcfl
+        s_sth[tid] = l_sth
+        s_sact[tid] = l_sact
+        s_mpsi[tid] = l_mpsi
+    end
+    @synchronize()
+
+    off = Int32(PCG_REDUCE_BLOCK_SIZE ÷ 2)
+    while off >= Int32(1)
+        if tid <= off
+            @inbounds begin
+                s_mth[tid] = max(s_mth[tid], s_mth[tid + off])
+                s_mcfl[tid] = max(s_mcfl[tid], s_mcfl[tid + off])
+                s_sth[tid] += s_sth[tid + off]
+                s_sact[tid] += s_sact[tid + off]
+                s_mpsi[tid] = max(s_mpsi[tid], s_mpsi[tid + off])
+            end
+        end
+        @synchronize()
+        off >>= 1
+    end
+
+    if tid == Int32(1)
+        base = (bid - Int32(1)) * Int32(5)
+        @inbounds begin
+            red_out[base + Int32(1)] = s_mth[1]
+            red_out[base + Int32(2)] = s_mcfl[1]
+            red_out[base + Int32(3)] = s_sth[1]
+            red_out[base + Int32(4)] = s_sact[1]
+            red_out[base + Int32(5)] = s_mpsi[1]
+        end
+    end
+end
+
+function reduce_imex_face_stats(backend, ws::IMEXWorkspace, n_faces::Int)
+    if n_faces <= 0
+        return (0.0, 0.0, 0.0, 0.0, 0.0)
+    end
+    if backend isa CPU
+        mth = 0.0; mcfl = 0.0; sth = 0.0; sact = 0.0; mpsi = 0.0
+        th_arr = ws.theta
+        cf_arr = ws.face_cfl_a
+        ma_arr = ws.face_active_mask
+        ps_arr = ws.psi_shock
+        @inbounds for i in 1:n_faces
+            th = th_arr[i]
+            cf = cf_arr[i]
+            ps = ps_arr[i]
+            th > mth && (mth = th)
+            cf > mcfl && (mcfl = cf)
+            ps > mpsi && (mpsi = ps)
+            sth += th
+            sact += Float64(ma_arr[i])
+        end
+        return (mth, mcfl, sth, sact, mpsi)
+    end
+    n_groups = min(cld(n_faces, PCG_REDUCE_BLOCK_SIZE), PCG_REDUCE_MAX_BLOCKS)
+    imex_reduce_face_stats_kernel!(backend, PCG_REDUCE_BLOCK_SIZE)(
+        ws.pcg_ws.red_dev,
+        ws.theta,
+        ws.face_active_mask,
+        ws.psi_shock,
+        ws.face_cfl_a,
+        Int32(n_faces),
+        Int32(n_groups);
+        ndrange = n_groups * PCG_REDUCE_BLOCK_SIZE,
+    )
+    copyto!(ws.pcg_ws.red_host, 1, ws.pcg_ws.red_dev, 1, 5 * n_groups)
+    mth = 0.0; mcfl = 0.0; sth = 0.0; sact = 0.0; mpsi = 0.0
+    @inbounds for g in 0:(n_groups - 1)
+        base = 5 * g
+        v1 = ws.pcg_ws.red_host[base + 1]
+        v2 = ws.pcg_ws.red_host[base + 2]
+        v5 = ws.pcg_ws.red_host[base + 5]
+        v1 > mth && (mth = v1)
+        v2 > mcfl && (mcfl = v2)
+        sth += ws.pcg_ws.red_host[base + 3]
+        sact += ws.pcg_ws.red_host[base + 4]
+        v5 > mpsi && (mpsi = v5)
+    end
+    return (mth, mcfl, sth, sact, mpsi)
+end
+
 function solve_imex_stage_b!(
     state_next::EulerState,
     ws::IMEXWorkspace,
@@ -1356,7 +1477,9 @@ function solve_imex_stage_b!(
     config::IMEXConfig,
     p_ref_vec::AbstractVector{Float64},
     dt_stage::Float64,
-    t_stage::Float64,
+    t_stage::Float64;
+    amg_prec_reuse = nothing,
+    keep_amg::Bool = false,
 )
     graph = step.graph_mid
     n_cells = Int(graph.n_cells)
@@ -1471,15 +1594,9 @@ function solve_imex_stage_b!(
     )
 
     apply_A! = (y, v) -> apply_helmholtz_operator!(y, v, ws, graph)
-    b_lin_norm = sqrt(max(0.0, Float64(dot(ws.b_lin, ws.b_lin))))
-
-    theta_v = view(ws.theta, 1:n_faces)
-    mask_v = view(ws.face_active_mask, 1:n_faces)
-    psi_v = view(ws.psi_shock, 1:n_faces)
-    cfl_v = view(ws.face_cfl_a, 1:n_faces)
-
-    max_theta = n_faces > 0 ? Float64(maximum(theta_v)) : 0.0
-    max_cfl_a = n_faces > 0 ? Float64(maximum(cfl_v)) : 0.0
+    max_theta, max_cfl_a, sum_theta, n_active, max_psi = reduce_imex_face_stats(backend, ws, n_faces)
+    rr_b, _ = pcg_local_reduce_rr_sumr(backend, ws.pcg_ws, ws.b_lin, ws.helmholtz_diag, n_cells, false)
+    b_lin_norm = sqrt(max(0.0, rr_b))
 
     prec_choice = resolve_preconditioner_choice(
         config.preconditioner,
@@ -1488,21 +1605,33 @@ function solve_imex_stage_b!(
         max_theta = max_theta,
         max_cfl_a = max_cfl_a,
     )
+    reused_amg = false
     amg_prec = if prec_choice == :amg && b_lin_norm > config.pcg_atol
-        build_amg_hierarchy(
-            graph,
-            ws.face_weight,
-            ws.helmholtz_diag;
-            n_owned = n_cells,
-            n_total = n_cells,
-            config = config.amg_config,
-            zero_mean = false,
-        )
+        if amg_prec_reuse !== nothing
+            reused_amg = true
+            amg_prec_reuse
+        else
+            cand = build_amg_hierarchy(
+                graph,
+                ws.face_weight,
+                ws.helmholtz_diag;
+                n_owned = n_cells,
+                n_total = n_cells,
+                config = config.amg_config,
+                zero_mean = false,
+            )
+            if amg_is_degenerate_single_level(cand)
+                free_amg_hierarchy!(cand)
+                nothing
+            else
+                cand
+            end
+        end
     else
         nothing
     end
     use_flex = (amg_prec !== nothing) && (config.amg_config.cycle == :kcycle)
-    apply_A_eff! = amg_prec !== nothing ? ((y, v) -> apply_amg_matrix!(y, v, amg_prec.levels[1].mat)) : apply_A!
+    apply_A_eff! = (amg_prec !== nothing && !reused_amg) ? ((y, v) -> apply_amg_matrix!(y, v, amg_prec.levels[1].mat)) : apply_A!
 
     copyto!(ws.rhs_total, ws.b_lin)
     pcg_res = solve_pcg!(
@@ -1631,17 +1760,15 @@ function solve_imex_stage_b!(
         apply_stage_b!()
     end
 
-    if amg_prec !== nothing
+    if amg_prec !== nothing && !reused_amg && !keep_amg
         free_amg_hierarchy!(amg_prec)
+        amg_prec = nothing
     end
 
-    synchronize_backend(backend)
-    n_active = n_faces > 0 ? Float64(sum(mask_v)) : 0.0
-    mean_theta = n_active > 0.0 ? (Float64(sum(theta_v)) / n_active) : 0.0
-    max_psi = n_faces > 0 ? Float64(maximum(psi_v)) : 0.0
-    dp_max = Float64(maximum(abs.(ws.delta_p)))
+    mean_theta = n_active > 0.0 ? (sum_theta / n_active) : 0.0
+    dp_max = n_cells > 0 ? Float64(maximum(abs, ws.delta_p)) : 0.0
 
-    return IMEXStepResult(
+    res = IMEXStepResult(
         pcg_res,
         total_iters,
         picard_done,
@@ -1652,6 +1779,7 @@ function solve_imex_stage_b!(
         b_lin_norm,
         dp_max,
     )
+    return keep_amg ? (res, amg_prec) : res
 end
 
 @inline function blended_low_mach_weight(ma_loc::Float64, theta::Float64, ma_limit::Float64, ma_limit_implicit::Float64)
@@ -1847,6 +1975,7 @@ function advance_imex_step!(
     workspace::Union{Nothing, IMEXWorkspace} = nothing,
     t::Float64 = 0.0,
     wmles_filter::Union{Nothing, WMLESFilterState} = nothing,
+    keep_amg::Bool = false,
 )
     graph = step.graph_mid
     n_cells = Int(graph.n_cells)
@@ -1856,12 +1985,13 @@ function advance_imex_step!(
     ensure_imex_workspace!(ws, n_cells, n_faces)
 
     if n_cells == 0
-        return IMEXStepResult(
+        empty_res = IMEXStepResult(
             PCGResult(true, Int32(0), 0.0, 0.0, 0.0),
             Int32(0),
             Int32(0),
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
         )
+        return keep_amg ? (empty_res, nothing) : empty_res
     end
 
     compute_explicit_face_fluxes!(ws.fv_ws, state, step, config.fv; t = t, wmles_filter = wmles_filter)
@@ -1930,7 +2060,7 @@ function advance_imex_step!(
         ndrange = n_cells,
     )
 
-    return solve_imex_stage_b!(state_next, ws, step, config, ws.fv_ws.prim.p, step.dt, t)
+    return solve_imex_stage_b!(state_next, ws, step, config, ws.fv_ws.prim.p, step.dt, t; keep_amg = keep_amg)
 end
 
 """
@@ -1962,15 +2092,16 @@ function advance_imex_rk2!(
     ensure_imex_workspace!(ws, n_cells, n_faces)
 
     if n_cells == 0
-        return IMEXStepResult(
+        empty_res = IMEXStepResult(
             PCGResult(true, Int32(0), 0.0, 0.0, 0.0),
             Int32(0),
             Int32(0),
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
         )
+        return keep_amg ? (empty_res, nothing) : empty_res
     end
 
-    res1 = advance_imex_step!(ws.rk_stage1, state, step, config; workspace = ws, t = t, wmles_filter = wmles_filter)
+    res1, amg_stage1 = advance_imex_step!(ws.rk_stage1, state, step, config; workspace = ws, t = t, wmles_filter = wmles_filter, keep_amg = true)
     copyto!(ws.p_ref, ws.fv_ws.prim.p)
 
     t_s2 = t + step.dt
@@ -2046,7 +2177,13 @@ function advance_imex_rk2!(
         ndrange = n_cells,
     )
 
-    res2 = solve_imex_stage_b!(state_next, ws, step, config, ws.p_ref, 0.5 * step.dt, t_s2)
+    res2 = try
+        solve_imex_stage_b!(state_next, ws, step, config, ws.p_ref, 0.5 * step.dt, t_s2; amg_prec_reuse = amg_stage1)
+    finally
+        if amg_stage1 !== nothing
+            free_amg_hierarchy!(amg_stage1)
+        end
+    end
 
     return IMEXStepResult(
         res2.pcg_result,

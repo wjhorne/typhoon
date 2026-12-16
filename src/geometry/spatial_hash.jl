@@ -269,6 +269,135 @@ end
     @inbounds dst[idx] = Int32(src[idx])
 end
 
+const BBOX_REDUCE_BLOCK_SIZE = 256
+const BBOX_REDUCE_MAX_BLOCKS = 128
+
+@kernel function reduce_bbox3d_kernel!(
+    out_buf,
+    @Const(px),
+    @Const(py),
+    @Const(pz),
+    n::Int32,
+)
+    tid = Int32(@index(Local))
+    bid = Int32(@index(Group))
+    nblocks = Int32(@ndrange()[1]) ÷ Int32(BBOX_REDUCE_BLOCK_SIZE)
+    stride = nblocks * Int32(BBOX_REDUCE_BLOCK_SIZE)
+
+    s_xmin = @localmem Float64 (BBOX_REDUCE_BLOCK_SIZE,)
+    s_xmax = @localmem Float64 (BBOX_REDUCE_BLOCK_SIZE,)
+    s_ymin = @localmem Float64 (BBOX_REDUCE_BLOCK_SIZE,)
+    s_ymax = @localmem Float64 (BBOX_REDUCE_BLOCK_SIZE,)
+    s_zmin = @localmem Float64 (BBOX_REDUCE_BLOCK_SIZE,)
+    s_zmax = @localmem Float64 (BBOX_REDUCE_BLOCK_SIZE,)
+
+    lx0 = Inf; lx1 = -Inf
+    ly0 = Inf; ly1 = -Inf
+    lz0 = Inf; lz1 = -Inf
+
+    idx = (bid - Int32(1)) * Int32(BBOX_REDUCE_BLOCK_SIZE) + tid
+    @inbounds while idx <= n
+        x = px[idx]
+        y = py[idx]
+        z = pz[idx]
+        if x < lx0; lx0 = x; end
+        if x > lx1; lx1 = x; end
+        if y < ly0; ly0 = y; end
+        if y > ly1; ly1 = y; end
+        if z < lz0; lz0 = z; end
+        if z > lz1; lz1 = z; end
+        idx += stride
+    end
+
+    @inbounds begin
+        s_xmin[tid] = lx0; s_xmax[tid] = lx1
+        s_ymin[tid] = ly0; s_ymax[tid] = ly1
+        s_zmin[tid] = lz0; s_zmax[tid] = lz1
+    end
+    @synchronize()
+
+    step = Int32(BBOX_REDUCE_BLOCK_SIZE) >> Int32(1)
+    while step > Int32(0)
+        @inbounds if tid <= step
+            j = tid + step
+            if s_xmin[j] < s_xmin[tid]; s_xmin[tid] = s_xmin[j]; end
+            if s_xmax[j] > s_xmax[tid]; s_xmax[tid] = s_xmax[j]; end
+            if s_ymin[j] < s_ymin[tid]; s_ymin[tid] = s_ymin[j]; end
+            if s_ymax[j] > s_ymax[tid]; s_ymax[tid] = s_ymax[j]; end
+            if s_zmin[j] < s_zmin[tid]; s_zmin[tid] = s_zmin[j]; end
+            if s_zmax[j] > s_zmax[tid]; s_zmax[tid] = s_zmax[j]; end
+        end
+        @synchronize()
+        step >>= Int32(1)
+    end
+
+    @inbounds if tid == Int32(1)
+        base = (bid - Int32(1)) * Int32(6)
+        out_buf[base + Int32(1)] = s_xmin[1]
+        out_buf[base + Int32(2)] = s_xmax[1]
+        out_buf[base + Int32(3)] = s_ymin[1]
+        out_buf[base + Int32(4)] = s_ymax[1]
+        out_buf[base + Int32(5)] = s_zmin[1]
+        out_buf[base + Int32(6)] = s_zmax[1]
+    end
+end
+
+"""
+    reduce_bbox3d(backend, px, py, pz; n=length(px)) -> (xmin, xmax, ymin, ymax, zmin, zmax)
+
+Compute all six coordinate extrema of `(px[1:n], py[1:n], pz[1:n])` in a single
+fused reduction pass with one device-to-host transfer.
+"""
+function reduce_bbox3d(
+    backend,
+    px::AbstractVector{Float64},
+    py::AbstractVector{Float64},
+    pz::AbstractVector{Float64};
+    n::Integer = length(px),
+)
+    n_eff = Int(n)
+    n_eff <= 0 && return (Inf, -Inf, Inf, -Inf, Inf, -Inf)
+    if backend isa CPU
+        xmin = Inf; xmax = -Inf
+        ymin = Inf; ymax = -Inf
+        zmin = Inf; zmax = -Inf
+        @inbounds for i in 1:n_eff
+            x = px[i]; y = py[i]; z = pz[i]
+            if x < xmin; xmin = x; end
+            if x > xmax; xmax = x; end
+            if y < ymin; ymin = y; end
+            if y > ymax; ymax = y; end
+            if z < zmin; zmin = z; end
+            if z > zmax; zmax = z; end
+        end
+        return (xmin, xmax, ymin, ymax, zmin, zmax)
+    end
+    nblocks = min(BBOX_REDUCE_MAX_BLOCKS, max(1, cld(n_eff, BBOX_REDUCE_BLOCK_SIZE)))
+    out_dev = allocate_device(backend, Float64, 6 * nblocks)
+    reduce_bbox3d_kernel!(backend, BBOX_REDUCE_BLOCK_SIZE)(
+        out_dev, px, py, pz, Int32(n_eff);
+        ndrange = nblocks * BBOX_REDUCE_BLOCK_SIZE,
+    )
+    out_h = Array(out_dev)
+    free_device_array!(out_dev)
+    xmin = Inf; xmax = -Inf
+    ymin = Inf; ymax = -Inf
+    zmin = Inf; zmax = -Inf
+    @inbounds for b in 0:(nblocks - 1)
+        base = 6 * b
+        v1 = out_h[base + 1]; v2 = out_h[base + 2]
+        v3 = out_h[base + 3]; v4 = out_h[base + 4]
+        v5 = out_h[base + 5]; v6 = out_h[base + 6]
+        if v1 < xmin; xmin = v1; end
+        if v2 > xmax; xmax = v2; end
+        if v3 < ymin; ymin = v3; end
+        if v4 > ymax; ymax = v4; end
+        if v5 < zmin; zmin = v5; end
+        if v6 > zmax; zmax = v6; end
+    end
+    return (xmin, xmax, ymin, ymax, zmin, zmax)
+end
+
 """
     build_spatial_grid(backend, px, py, pz, domain; target_per_cell=4.0, max_buckets=0)
 
@@ -313,18 +442,20 @@ function build_spatial_grid(
         )
     end
 
+    need_bbox = !(domain.periodic_x && domain.periodic_y && domain.periodic_z)
+    px_min = 0.0; px_max = 0.0; py_min = 0.0; py_max = 0.0; pz_min = 0.0; pz_max = 0.0
+    if need_bbox
+        px_min, px_max, py_min, py_max, pz_min, pz_max = reduce_bbox3d(backend, px, py, pz; n = n_points)
+    end
+
     if domain.periodic_x
         gxmin, gxmax = domain.xmin, domain.xmax
     elseif is_unbounded_x(domain)
-        px_min = Float64(minimum(px))
-        px_max = Float64(maximum(px))
         span_x = px_max - px_min
         pad_x = span_x > 1.0e-12 ? 1.0e-9 * max(span_x, 1.0) : 0.5
         gxmin = px_min - pad_x
         gxmax = px_max + pad_x
     else
-        px_min = Float64(minimum(px))
-        px_max = Float64(maximum(px))
         gxmin = min(domain.xmin, px_min)
         gxmax = max(domain.xmax, px_max)
         pad_x = 1.0e-12 * max(gxmax - gxmin, 1.0)
@@ -335,15 +466,11 @@ function build_spatial_grid(
     if domain.periodic_y
         gymin, gymax = domain.ymin, domain.ymax
     elseif is_unbounded_y(domain)
-        py_min = Float64(minimum(py))
-        py_max = Float64(maximum(py))
         span_y = py_max - py_min
         pad_y = span_y > 1.0e-12 ? 1.0e-9 * max(span_y, 1.0) : 0.5
         gymin = py_min - pad_y
         gymax = py_max + pad_y
     else
-        py_min = Float64(minimum(py))
-        py_max = Float64(maximum(py))
         gymin = min(domain.ymin, py_min)
         gymax = max(domain.ymax, py_max)
         pad_y = 1.0e-12 * max(gymax - gymin, 1.0)
@@ -354,15 +481,11 @@ function build_spatial_grid(
     if domain.periodic_z
         gzmin, gzmax = domain.zmin, domain.zmax
     elseif is_unbounded_z(domain)
-        pz_min = Float64(minimum(pz))
-        pz_max = Float64(maximum(pz))
         span_z = pz_max - pz_min
         pad_z = span_z > 1.0e-12 ? 1.0e-9 * max(span_z, 1.0) : 0.5
         gzmin = pz_min - pad_z
         gzmax = pz_max + pad_z
     else
-        pz_min = Float64(minimum(pz))
-        pz_max = Float64(maximum(pz))
         gzmin = min(domain.zmin, pz_min)
         gzmax = max(domain.zmax, pz_max)
         pad_z = 1.0e-12 * max(gzmax - gzmin, 1.0)

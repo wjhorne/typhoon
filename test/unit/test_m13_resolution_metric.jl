@@ -174,8 +174,8 @@ end
         @test cfg_wmles.wall_model === true
         @test cfg_wmles.bl_cells == Int32(12)
         @test cfg_wmles.shock_capturing === true
-        @test cfg_wmles.feature_cells == Int32(6)
-        @test cfg_wmles.wake_decay == 0.03
+        @test cfg_wmles.feature_cells == Int32(8)
+        @test cfg_wmles.wake_decay == 0.015
         @test cfg_wmles.sgs_model === true
         @test cfg_wmles.max_cells == Int64(3_000_000)
 
@@ -188,10 +188,10 @@ end
         @test cfg_dns.sgs_model === false
         @test cfg_dns.max_cells == Int64(3_000_000)
 
-        @test cfg_wmles.gradation_rate == 0.20
+        @test cfg_wmles.gradation_rate == 0.12
         @test cfg_wmles.ar_max == 16.0
         @test cfg_wmles.guard_hops == Int32(2)
-        @test cfg_wmles.split_ratio == 1.5
+        @test cfg_wmles.split_ratio == 1.35
         @test cfg_wmles.coarsen_ratio == 0.6
         @test cfg_wmles.recycle_gain_margin == 2.2
 

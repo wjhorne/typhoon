@@ -2087,7 +2087,10 @@ function run_simulation_single_rank!(
     last_budget_scale = 1.0
     evaluated_resolution = false
 
+    has_dof6_body = any(b -> b.motion === :dof6, case.bodies)
     static_step_cache = (!use_active && eff_motion === :static && !has_moving_body) ? step0 : nothing
+    cached_probe_step = step0
+    vol_start_cached = step0.vol_end
     fv_ws = ExplicitFVWorkspace(backend, n_cells, Int(step0.graph_mid.n_faces))
     imex_ws = use_imex ? IMEXWorkspace(backend, n_cells, Int(step0.graph_mid.n_faces)) : nothing
     state_next = EulerState(backend, n_cells)
@@ -2128,10 +2131,15 @@ function run_simulation_single_rank!(
         else
             probe_step = if static_step_cache !== nothing
                 static_step_cache
+            elseif cached_probe_step !== nothing && length(cached_probe_step.vol_end) == n_cells
+                cached_probe_step
             elseif use_active
                 build_active_static_step(active, 1.0, case.domain; sdf = sdf_start, max_planes = case.max_planes, max_vertices = case.max_vertices)
             else
                 build_static_voronoi_step(gen_x, gen_y, gen_z, 1.0, case.domain; sdf = sdf_start, max_planes = case.max_planes, max_vertices = case.max_vertices)
+            end
+            if vol_start_cached === nothing && length(probe_step.vol_end) == n_cells
+                vol_start_cached = probe_step.vol_end
             end
             if use_imex
                 ensure_imex_workspace!(imex_ws, n_cells, Int(probe_step.graph_mid.n_faces))
@@ -2188,6 +2196,8 @@ function run_simulation_single_rank!(
         step_geom = if eff_motion === :static && !has_moving_body
             if static_step_cache !== nothing
                 with_dt(static_step_cache, dt)
+            elseif cached_probe_step !== nothing && length(cached_probe_step.vol_end) == n_cells
+                with_dt(cached_probe_step, dt)
             elseif use_active
                 build_active_static_step(active, dt, case.domain; sdf = sdf_start, max_planes = case.max_planes, max_vertices = case.max_vertices)
             else
@@ -2205,6 +2215,7 @@ function run_simulation_single_rank!(
                 conserved_to_primitive!(prim_vel, state, case.eos)
             end
             compute_generator_velocities!(vel_x, vel_y, vel_z, gen_x, gen_y, gen_z, prim_vel, eff_motion, case, rb_states, blend_radius)
+            vol_cache_arg = (vol_start_cached !== nothing && length(vol_start_cached) == n_cells) ? vol_start_cached : nothing
             if use_active
                 amb_vel = (case.ambient_state[2], case.ambient_state[3], case.ambient_state[4])
                 build_active_moving_step(
@@ -2213,6 +2224,8 @@ function run_simulation_single_rank!(
                     sdf_end = sdf_end,
                     sdf_mid = sdf_mid,
                     ambient_velocity = amb_vel,
+                    vol_start_cached = vol_cache_arg,
+                    compute_topology_stats = false,
                     max_planes = case.max_planes,
                     max_vertices = case.max_vertices,
                     preconditioner = case.solver.preconditioner,
@@ -2223,6 +2236,8 @@ function run_simulation_single_rank!(
                     sdf_start = sdf_start,
                     sdf_end = sdf_end,
                     sdf_mid = sdf_mid,
+                    vol_start_cached = vol_cache_arg,
+                    compute_topology_stats = false,
                     max_planes = case.max_planes,
                     max_vertices = case.max_vertices,
                     preconditioner = case.solver.preconditioner,
@@ -2310,9 +2325,19 @@ function run_simulation_single_rank!(
         t_cur += dt
         steps_done = step_idx
         sdf_cur = build_composite_sdf(case.bodies, rb_states)
+        if eff_motion === :static && !has_moving_body
+            cached_probe_step = step_geom
+            vol_start_cached = step_geom.vol_end
+        elseif !has_dof6_body
+            cached_probe_step = nothing
+            vol_start_cached = step_geom.vol_end
+        else
+            cached_probe_step = nothing
+            vol_start_cached = nothing
+        end
 
         if use_active && case.active_set.adapt_every > 0 && (step_idx % case.active_set.adapt_every == 0)
-            if case.resolution !== nothing
+            adapt_step = if case.resolution !== nothing
                 step_adapt = (eff_motion === :static && !has_moving_body) ?
                     step_geom :
                     build_active_static_step(active, 1.0, case.domain; sdf = sdf_cur, max_planes = case.max_planes, max_vertices = case.max_vertices)
@@ -2324,7 +2349,7 @@ function run_simulation_single_rank!(
                 )
                 last_budget_scale = res_field.budget_scale
                 evaluated_resolution = true
-                state, _ = adapt_active_set!(
+                state, _, post_step = adapt_active_set!(
                     active, state, case.eos, ref_as, case.domain, sdf_cur, case.active_set.config;
                     step = step_adapt,
                     res_config = case.resolution,
@@ -2336,25 +2361,36 @@ function run_simulation_single_rank!(
                     enable_body_refine = false,
                     enable_interior_split = true,
                     enable_far_coarsen = case.active_set.enable_far_coarsen,
+                    return_step = true,
                     max_planes = case.max_planes,
                     max_vertices = case.max_vertices,
                 )
+                post_step
             else
-                state, _ = adapt_active_set!(
+                state, _, post_step = adapt_active_set!(
                     active, state, case.eos, ref_as, case.domain, sdf_cur, case.active_set.config;
                     enable_spawn = case.active_set.enable_spawn,
                     enable_prune = case.active_set.enable_prune,
                     enable_sliver_cull = case.active_set.enable_sliver_cull,
                     enable_body_refine = case.active_set.enable_body_refine,
                     enable_far_coarsen = case.active_set.enable_far_coarsen,
+                    return_step = true,
                     max_planes = case.max_planes,
                     max_vertices = case.max_vertices,
                 )
+                post_step
             end
             gen_x = active.gen_x
             gen_y = active.gen_y
             gen_z = active.gen_z
             n_cells = length(gen_x)
+            if adapt_step !== nothing && length(adapt_step.vol_end) == n_cells
+                cached_probe_step = adapt_step
+                vol_start_cached = adapt_step.vol_end
+            else
+                cached_probe_step = nothing
+                vol_start_cached = nothing
+            end
         end
 
         if case.output.vtkhdf_every > 0 && (step_idx % case.output.vtkhdf_every == 0)

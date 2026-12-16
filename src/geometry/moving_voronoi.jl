@@ -382,7 +382,7 @@ function advance_generators!(
         h_est = estimate_cloud_spacing(gen_x_start, gen_y_start, gen_z_start, domain)
         m_default = 1.0e-3 * h_est
         phi_buf = allocate_device(backend, Float64, n_cells)
-        compute_start_wall_clearance_kernel!(backend)(
+        compute_start_wall_clearance_kernel!(backend, 256)(
             phi_buf, gen_x_start, gen_y_start, gen_z_start, domain, sdf_start;
             ndrange = n_cells,
         )
@@ -390,7 +390,7 @@ function advance_generators!(
         (isfinite(min_phi) && min_phi > 0.0) ? min(m_default, 0.25 * min_phi) : m_default
     end
 
-    advance_generators_velocity_kernel!(backend)(
+    advance_generators_velocity_kernel!(backend, 256)(
         gen_x_end,
         gen_y_end,
         gen_z_end,
@@ -607,7 +607,7 @@ function classify_face_topology(
     n_vanished = Int32(0)
     if n_s > 0
         s_flags = allocate_device(backend, Int32, n_s)
-        match_faces_against_graph_kernel!(backend)(
+        match_faces_against_graph_kernel!(backend, 256)(
             s_flags,
             graph_start.face_owner,
             graph_start.face_neighbor,
@@ -633,7 +633,7 @@ function classify_face_topology(
     n_appeared = Int32(0)
     if n_e > 0
         e_flags = allocate_device(backend, Int32, n_e)
-        match_faces_against_graph_kernel!(backend)(
+        match_faces_against_graph_kernel!(backend, 256)(
             e_flags,
             graph_end.face_owner,
             graph_end.face_neighbor,
@@ -658,7 +658,7 @@ function classify_face_topology(
     n_mid_transient = Int32(0)
     if n_m > 0
         m_flags = allocate_device(backend, Int32, n_m)
-        classify_mid_transient_kernel!(backend)(
+        classify_mid_transient_kernel!(backend, 256)(
             m_flags,
             graph_mid.face_owner,
             graph_mid.face_neighbor,
@@ -1451,7 +1451,7 @@ function reconcile_moving_voronoi_step(
     bnd_priority = allocate_device(backend, UInt8, n_faces)
 
     if n_faces > 0
-        compute_baseline_swept_volumes_kernel!(backend)(
+        compute_baseline_swept_volumes_kernel!(backend, 256)(
             face_swept_vol,
             face_dist,
             lap_weight,
@@ -1501,7 +1501,7 @@ function reconcile_moving_voronoi_step(
 
     rhs = zeros_device(backend, Float64, n_cells)
     if n_cells > 0
-        compute_cell_gcl_rhs_kernel!(backend)(
+        compute_cell_gcl_rhs_kernel!(backend, 256)(
             rhs,
             vol_start,
             vol_end,
@@ -1521,7 +1521,7 @@ function reconcile_moving_voronoi_step(
         max_prio = maximum(bnd_priority)
         if max_prio > UInt8(0) && abs(global_err) > 0.0
             masked_area = allocate_device(backend, Float64, n_faces)
-            mask_priority_area_kernel!(backend)(
+            mask_priority_area_kernel!(backend, 256)(
                 masked_area,
                 graph_mid.face_area,
                 bnd_priority,
@@ -1531,7 +1531,7 @@ function reconcile_moving_voronoi_step(
             adj_area = Float64(sum(masked_area))
             if adj_area > 0.0
                 shift_per_area = global_err / adj_area
-                adjust_boundary_swept_vol_kernel!(backend)(
+                adjust_boundary_swept_vol_kernel!(backend, 256)(
                     face_swept_vol,
                     graph_mid.face_area,
                     bnd_priority,
@@ -1540,7 +1540,7 @@ function reconcile_moving_voronoi_step(
                     ndrange = n_faces,
                 )
                 boundary_vol_correction = global_err
-                compute_cell_gcl_rhs_kernel!(backend)(
+                compute_cell_gcl_rhs_kernel!(backend, 256)(
                     rhs,
                     vol_start,
                     vol_end,
@@ -1559,7 +1559,7 @@ function reconcile_moving_voronoi_step(
     pcg_res = PCGResult(true, Int32(0), 0.0, 0.0, 0.0)
 
     if n_cells > 0
-        build_laplacian_diag_kernel!(backend)(
+        build_laplacian_diag_kernel!(backend, 256)(
             diag,
             graph_mid.cell_face_offsets,
             graph_mid.cell_face_ids,
@@ -1572,7 +1572,7 @@ function reconcile_moving_voronoi_step(
         pcg_ws = PCGWorkspace(backend, n_cells)
 
         apply_lap! = (y, x) -> begin
-            apply_graph_laplacian_kernel!(backend)(
+            apply_graph_laplacian_kernel!(backend, 256)(
                 y,
                 x,
                 graph_mid.cell_face_offsets,
@@ -1622,7 +1622,7 @@ function reconcile_moving_voronoi_step(
     end
 
     if n_faces > 0
-        apply_potential_correction_kernel!(backend)(
+        apply_potential_correction_kernel!(backend, 256)(
             face_swept_vol,
             face_wn,
             psi,
@@ -1680,6 +1680,114 @@ function reconcile_moving_voronoi_step(
     )
 end
 
+@kernel function gcl_rhs_vol_stats_kernel!(
+    red_out,
+    @Const(rhs),
+    @Const(vol_start),
+    @Const(vol_end),
+    n::Int32,
+    n_groups::Int32,
+)
+    tid = Int32(@index(Local))
+    bid = Int32(@index(Group))
+    s_sum = @localmem Float64 (PCG_REDUCE_BLOCK_SIZE,)
+    s_max = @localmem Float64 (PCG_REDUCE_BLOCK_SIZE,)
+
+    l_sum = 0.0
+    l_max = 1.0e-30
+    stride = n_groups * Int32(PCG_REDUCE_BLOCK_SIZE)
+    idx = (bid - Int32(1)) * Int32(PCG_REDUCE_BLOCK_SIZE) + tid
+    @inbounds while idx <= n
+        l_sum += rhs[idx]
+        vs = vol_start[idx]
+        ve = vol_end[idx]
+        mv = vs > ve ? vs : ve
+        if mv > l_max
+            l_max = mv
+        end
+        idx += stride
+    end
+
+    @inbounds begin
+        s_sum[tid] = l_sum
+        s_max[tid] = l_max
+    end
+    @synchronize()
+
+    off = Int32(PCG_REDUCE_BLOCK_SIZE ÷ 2)
+    while off >= Int32(1)
+        if tid <= off
+            @inbounds begin
+                s_sum[tid] += s_sum[tid + off]
+                other_max = s_max[tid + off]
+                if other_max > s_max[tid]
+                    s_max[tid] = other_max
+                end
+            end
+        end
+        @synchronize()
+        off >>= 1
+    end
+
+    if tid == Int32(1)
+        base = (bid - Int32(1)) * Int32(2)
+        @inbounds begin
+            red_out[base + Int32(1)] = s_sum[1]
+            red_out[base + Int32(2)] = s_max[1]
+        end
+    end
+end
+
+function compute_gcl_rhs_vol_stats(
+    backend,
+    ws::PCGWorkspace,
+    rhs::AbstractVector{Float64},
+    vol_start::AbstractVector{Float64},
+    vol_end::AbstractVector{Float64},
+    n::Int,
+)
+    if n <= 0
+        return (0.0, 1.0e-30)
+    end
+    if backend isa CPU
+        s_sum = 0.0
+        s_max = 1.0e-30
+        @inbounds for i in 1:n
+            s_sum += rhs[i]
+            vs = vol_start[i]
+            ve = vol_end[i]
+            mv = vs > ve ? vs : ve
+            if mv > s_max
+                s_max = mv
+            end
+        end
+        return (s_sum, s_max)
+    end
+    n_groups = min(cld(n, PCG_REDUCE_BLOCK_SIZE), PCG_REDUCE_MAX_BLOCKS)
+    gcl_rhs_vol_stats_kernel!(backend, PCG_REDUCE_BLOCK_SIZE)(
+        ws.red_dev,
+        rhs,
+        vol_start,
+        vol_end,
+        Int32(n),
+        Int32(n_groups);
+        ndrange = n_groups * PCG_REDUCE_BLOCK_SIZE,
+    )
+    n_vals = 2 * n_groups
+    copyto!(ws.red_host, 1, ws.red_dev, 1, n_vals)
+    s_sum = 0.0
+    s_max = 1.0e-30
+    @inbounds for g in 0:(n_groups - 1)
+        base = 2 * g
+        s_sum += ws.red_host[base + 1]
+        mv = ws.red_host[base + 2]
+        if mv > s_max
+            s_max = mv
+        end
+    end
+    return (s_sum, s_max)
+end
+
 """
     reconcile_moving_voronoi_step(mesh_mid::CompactVoronoiMesh, vol_start, vol_end, gen_x_start, gen_y_start, gen_z_start, gen_x_mid, gen_y_mid, gen_z_mid, gen_x_end, gen_y_end, gen_z_end, disp_x, disp_y, disp_z, dt; ...) -> MovingVoronoiStep
 
@@ -1724,14 +1832,14 @@ function reconcile_moving_voronoi_step(
     n_cells = Int(graph_mid.n_cells)
     n_faces = Int(graph_mid.n_faces)
 
-    face_swept_vol = zeros_device(backend, Float64, n_faces)
-    face_wn = zeros_device(backend, Float64, n_faces)
-    face_dist = zeros_device(backend, Float64, n_faces)
-    lap_weight = zeros_device(backend, Float64, n_faces)
+    face_swept_vol = allocate_device(backend, Float64, n_faces)
+    face_wn = allocate_device(backend, Float64, n_faces)
+    face_dist = allocate_device(backend, Float64, n_faces)
+    lap_weight = allocate_device(backend, Float64, n_faces)
     bnd_priority = allocate_device(backend, UInt8, n_faces)
 
     if n_faces > 0
-        compute_baseline_swept_volumes_compact_kernel!(backend)(
+        compute_baseline_swept_volumes_compact_kernel!(backend, 256)(
             face_swept_vol,
             face_dist,
             lap_weight,
@@ -1778,9 +1886,9 @@ function reconcile_moving_voronoi_step(
         )
     end
 
-    rhs = zeros_device(backend, Float64, n_cells)
+    rhs = allocate_device(backend, Float64, n_cells)
     if n_cells > 0
-        compute_cell_gcl_rhs_kernel!(backend)(
+        compute_cell_gcl_rhs_kernel!(backend, 256)(
             rhs,
             vol_start,
             vol_end,
@@ -1793,14 +1901,15 @@ function reconcile_moving_voronoi_step(
     end
 
     use_spd_open = has_ambient_frontier && (graph_mid.n_open_faces > Int32(0))
+    pcg_ws = n_cells > 0 ? PCGWorkspace(backend, n_cells) : nothing
+    global_err, vol_scale = n_cells > 0 ? compute_gcl_rhs_vol_stats(backend, pcg_ws, rhs, vol_start, vol_end, n_cells) : (0.0, 1.0e-30)
 
     boundary_vol_correction = 0.0
-    if !use_spd_open && n_cells > 0 && n_faces > 0
-        global_err = Float64(sum(rhs))
+    if !use_spd_open && n_cells > 0 && n_faces > 0 && abs(global_err) > 0.0
         max_prio = maximum(bnd_priority)
-        if max_prio > UInt8(0) && abs(global_err) > 0.0
+        if max_prio > UInt8(0)
             masked_area = allocate_device(backend, Float64, n_faces)
-            mask_priority_area_kernel!(backend)(
+            mask_priority_area_kernel!(backend, 256)(
                 masked_area,
                 graph_mid.face_area,
                 bnd_priority,
@@ -1811,7 +1920,7 @@ function reconcile_moving_voronoi_step(
             free_device_array!(masked_area)
             if adj_area > 0.0
                 shift_per_area = global_err / adj_area
-                adjust_boundary_swept_vol_kernel!(backend)(
+                adjust_boundary_swept_vol_kernel!(backend, 256)(
                     face_swept_vol,
                     graph_mid.face_area,
                     bnd_priority,
@@ -1820,7 +1929,7 @@ function reconcile_moving_voronoi_step(
                     ndrange = n_faces,
                 )
                 boundary_vol_correction = global_err
-                compute_cell_gcl_rhs_kernel!(backend)(
+                compute_cell_gcl_rhs_kernel!(backend, 256)(
                     rhs,
                     vol_start,
                     vol_end,
@@ -1835,12 +1944,12 @@ function reconcile_moving_voronoi_step(
     end
     free_device_array!(bnd_priority)
 
-    diag = zeros_device(backend, Float64, n_cells)
-    psi = zeros_device(backend, Float64, n_cells)
+    diag = allocate_device(backend, Float64, n_cells)
+    psi = allocate_device(backend, Float64, n_cells)
     pcg_res = PCGResult(true, Int32(0), 0.0, 0.0, 0.0)
 
     if n_cells > 0
-        build_laplacian_diag_kernel!(backend)(
+        build_laplacian_diag_kernel!(backend, 256)(
             diag,
             graph_mid.cell_face_offsets,
             graph_mid.cell_face_ids,
@@ -1848,12 +1957,10 @@ function reconcile_moving_voronoi_step(
             ndrange = n_cells,
         )
 
-        vol_scale = max(Float64(maximum(vol_start)), Float64(maximum(vol_end)), 1.0e-30)
         max_it = pcg_max_iters > 0 ? Int(pcg_max_iters) : max(500, 4 * n_cells)
-        pcg_ws = PCGWorkspace(backend, n_cells)
 
         apply_lap! = (y, x) -> begin
-            apply_graph_laplacian_kernel!(backend)(
+            apply_graph_laplacian_kernel!(backend, 256)(
                 y,
                 x,
                 graph_mid.cell_face_offsets,
@@ -1905,7 +2012,7 @@ function reconcile_moving_voronoi_step(
     free_device_array!(diag)
 
     if n_faces > 0
-        apply_potential_correction_kernel!(backend)(
+        apply_potential_correction_kernel!(backend, 256)(
             face_swept_vol,
             face_wn,
             psi,
@@ -2210,7 +2317,7 @@ function compute_gcl_residuals(step::MovingVoronoiStep)
     vol_mean = (Float64(sum(step.vol_start)) + Float64(sum(step.vol_end))) / (2.0 * Float64(n_cells))
     vol_floor = max(1.0e-12 * vol_mean, 1.0e-30)
 
-    compute_gcl_residuals_kernel!(backend)(
+    compute_gcl_residuals_kernel!(backend, 256)(
         abs_res,
         rel_res,
         step.vol_start,
@@ -2413,7 +2520,7 @@ function advance_freestream_euler_step!(
     flux_rhoE = allocate_device(backend, Float64, n_faces)
 
     if n_faces > 0
-        compute_freestream_face_fluxes_kernel!(backend)(
+        compute_freestream_face_fluxes_kernel!(backend, 256)(
             flux_rho,
             flux_rhou,
             flux_rhov,
@@ -2442,7 +2549,7 @@ function advance_freestream_euler_step!(
         )
     end
 
-    apply_fv_update_kernel!(backend)(
+    apply_fv_update_kernel!(backend, 256)(
         rho_next,
         rhou_next,
         rhov_next,

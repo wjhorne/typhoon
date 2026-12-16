@@ -1,6 +1,6 @@
-const DEFAULT_GRADATION_RATE = 0.20
+const DEFAULT_GRADATION_RATE = 0.12
 const DEFAULT_GUARD_HOPS = Int32(2)
-const DEFAULT_SPLIT_RATIO = 1.5
+const DEFAULT_SPLIT_RATIO = 1.35
 const DEFAULT_COARSEN_RATIO = 0.6
 const DEFAULT_RECYCLE_GAIN_MARGIN = 2.2
 const DEFAULT_AR_MAX = 16.0
@@ -27,9 +27,9 @@ Primary user fields:
 - `shock_capturing`: `false` resolves viscous shock thickness `delta_shock`;
   `true` lifts `delta_shock` and relies on HLLC-LM
 - `feature_cells`: minimum cells across vortex cores (`r_c`), shear layers,
-  curved shocks (`R_shock`), and entropy layers (`l_s`) (`16` DNS, `6` WMLES)
+  curved shocks (`R_shock`), and entropy layers (`l_s`) (`16` DNS, `8` WMLES)
 - `wake_decay`: dimensionless `phi / r_c` downstream wake relaxation coefficient
-  (`0.0` untruncated DNS, `0.03` WMLES)
+  (`0.0` untruncated DNS, `0.015` WMLES)
 - `sgs_model`: `false` resolves Kolmogorov scale (`h <= 2 * eta`); `true` lifts
   `eta` for `WALESGSModel`
 - `max_cells`: per-rank cell budget enforced smoothly via continuous metric
@@ -88,8 +88,8 @@ function ResolutionConfig(
     wm_val = wall_model === nothing ? !is_dns : wall_model
     bl_val = Int32(bl_cells === nothing ? (is_dns ? 32 : 12) : bl_cells)
     sc_val = shock_capturing === nothing ? !is_dns : shock_capturing
-    fc_val = Int32(feature_cells === nothing ? (is_dns ? 16 : 6) : feature_cells)
-    wd_val = Float64(wake_decay === nothing ? (is_dns ? 0.0 : 0.03) : wake_decay)
+    fc_val = Int32(feature_cells === nothing ? (is_dns ? 16 : 8) : feature_cells)
+    wd_val = Float64(wake_decay === nothing ? (is_dns ? 0.0 : 0.015) : wake_decay)
     sgs_val = sgs_model === nothing ? !is_dns : sgs_model
     mc_val = Int64(max_cells)
     gr_val = Float64(gradation_rate)
@@ -626,30 +626,29 @@ function detect_mesh_dimension(
     n_owned::Integer = length(gen_x),
     comm::Union{Nothing, MPI.Comm} = nothing,
 )
+    if is_unbounded_x(domain) && is_unbounded_y(domain) && is_unbounded_z(domain)
+        return (Int32(3), 1.0, Int32(0))
+    end
     n_eff = min(max(Int(n_owned), 0), length(gen_x))
+    backend = KernelAbstractions.get_backend(gen_x)
     if comm === nothing
         n_eff <= 1 && return (Int32(3), 1.0, Int32(0))
-        span_x = Float64(maximum(view(gen_x, 1:n_eff))) - Float64(minimum(view(gen_x, 1:n_eff)))
-        span_y = Float64(maximum(view(gen_y, 1:n_eff))) - Float64(minimum(view(gen_y, 1:n_eff)))
-        span_z = Float64(maximum(view(gen_z, 1:n_eff))) - Float64(minimum(view(gen_z, 1:n_eff)))
+        x0, x1, y0, y1, z0, z1 = reduce_bbox3d(backend, gen_x, gen_y, gen_z; n = n_eff)
+        span_x = x1 - x0
+        span_y = y1 - y0
+        span_z = z1 - z0
     else
-        n_global = Int64(MPI.Allreduce(Int64(n_eff), MPI.SUM, comm))
-        n_global <= 1 && return (Int32(3), 1.0, Int32(0))
-        loc_min = n_eff > 0 ? Float64[
-            Float64(minimum(view(gen_x, 1:n_eff))),
-            Float64(minimum(view(gen_y, 1:n_eff))),
-            Float64(minimum(view(gen_z, 1:n_eff))),
-        ] : Float64[Inf, Inf, Inf]
-        loc_max = n_eff > 0 ? Float64[
-            Float64(maximum(view(gen_x, 1:n_eff))),
-            Float64(maximum(view(gen_y, 1:n_eff))),
-            Float64(maximum(view(gen_z, 1:n_eff))),
-        ] : Float64[-Inf, -Inf, -Inf]
-        glob_min = MPI.Allreduce(loc_min, MPI.MIN, comm)
-        glob_max = MPI.Allreduce(loc_max, MPI.MAX, comm)
-        span_x = glob_max[1] - glob_min[1]
-        span_y = glob_max[2] - glob_min[2]
-        span_z = glob_max[3] - glob_min[3]
+        x0, x1, y0, y1, z0, z1 = n_eff > 0 ?
+            reduce_bbox3d(backend, gen_x, gen_y, gen_z; n = n_eff) :
+            (Inf, -Inf, Inf, -Inf, Inf, -Inf)
+        loc_pack = Float64[x0, y0, z0, -x1, -y1, -z1, -Float64(n_eff)]
+        glob_min = MPI.Allreduce(loc_pack, MPI.MIN, comm)
+        if (-glob_min[7]) <= 0.0
+            return (Int32(3), 1.0, Int32(0))
+        end
+        span_x = (-glob_min[4]) - glob_min[1]
+        span_y = (-glob_min[5]) - glob_min[2]
+        span_z = (-glob_min[6]) - glob_min[3]
     end
 
     if !is_unbounded_z(domain)
@@ -1258,7 +1257,7 @@ function compute_bl_thickness!(
     n_sweeps = min(max(Int(max_sweeps), 16), max(n_global, 16))
     src_conn = wall_conn_a
     dst_conn = wall_conn_b
-    for _ in 1:n_sweeps
+    for sw in 1:n_sweeps
         if halo !== nothing
             exchange_halo!(src_conn, halo)
         end
@@ -1280,12 +1279,14 @@ function compute_bl_thickness!(
             )
         end
         src_conn, dst_conn = dst_conn, src_conn
-        chg = n_cells > 0 ? Float64(maximum(view(changed_buf, 1:n_cells))) : 0.0
-        if active_comm !== nothing
-            chg = Float64(MPI.Allreduce(chg, MPI.MAX, active_comm))
-        end
-        if chg < 0.5
-            break
+        if sw <= 2 || sw % 4 == 0 || sw == n_sweeps
+            chg = n_cells > 0 ? Float64(maximum(view(changed_buf, 1:n_cells))) : 0.0
+            if active_comm !== nothing
+                chg = Float64(MPI.Allreduce(chg, MPI.MAX, active_comm))
+            end
+            if chg < 0.5
+                break
+            end
         end
     end
 
@@ -1307,7 +1308,7 @@ function compute_bl_thickness!(
         )
     end
 
-    for _ in 1:n_sweeps
+    for sw in 1:n_sweeps
         if halo !== nothing
             exchange_halo!(delta_src, halo)
         end
@@ -1329,12 +1330,14 @@ function compute_bl_thickness!(
             )
         end
         delta_src, delta_dst = delta_dst, delta_src
-        chg = n_cells > 0 ? Float64(maximum(view(changed_buf, 1:n_cells))) : 0.0
-        if active_comm !== nothing
-            chg = Float64(MPI.Allreduce(chg, MPI.MAX, active_comm))
-        end
-        if chg < 0.5
-            break
+        if sw <= 2 || sw % 4 == 0 || sw == n_sweeps
+            chg = n_cells > 0 ? Float64(maximum(view(changed_buf, 1:n_cells))) : 0.0
+            if active_comm !== nothing
+                chg = Float64(MPI.Allreduce(chg, MPI.MAX, active_comm))
+            end
+            if chg < 0.5
+                break
+            end
         end
     end
 
@@ -1951,7 +1954,7 @@ function gradate_resolution_field!(
     dst = buf_alt
     n_global = active_comm === nothing ? n_cells : Int(MPI.Allreduce(Int64(n_cells), MPI.SUM, active_comm))
     limit = min(max(Int(max_sweeps), 16), max(n_global, 16))
-    for _ in 1:limit
+    for sw in 1:limit
         if halo !== nothing
             exchange_halo!(src, halo)
         end
@@ -1972,12 +1975,14 @@ function gradate_resolution_field!(
             )
         end
         src, dst = dst, src
-        chg = n_cells > 0 ? Float64(maximum(view(changed, 1:n_cells))) : 0.0
-        if active_comm !== nothing
-            chg = Float64(MPI.Allreduce(chg, MPI.MAX, active_comm))
-        end
-        if chg < 0.5
-            break
+        if sw <= 2 || sw % 4 == 0 || sw == limit
+            chg = n_cells > 0 ? Float64(maximum(view(changed, 1:n_cells))) : 0.0
+            if active_comm !== nothing
+                chg = Float64(MPI.Allreduce(chg, MPI.MAX, active_comm))
+            end
+            if chg < 0.5
+                break
+            end
         end
     end
     if src !== h_out && n_total > 0

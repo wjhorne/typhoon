@@ -311,14 +311,14 @@ using Typhoon
         @test c_wmles_visc.resolution.wall_model == true
         @test c_wmles_visc.resolution.bl_cells == Int32(12)
         @test c_wmles_visc.resolution.shock_capturing == true
-        @test c_wmles_visc.resolution.feature_cells == Int32(6)
-        @test c_wmles_visc.resolution.wake_decay == 0.03
+        @test c_wmles_visc.resolution.feature_cells == Int32(8)
+        @test c_wmles_visc.resolution.wake_decay == 0.015
         @test c_wmles_visc.resolution.sgs_model == true
         @test c_wmles_visc.resolution.max_cells == Int64(3_000_000)
         @test c_wmles_visc.turbulence isa WALESGSModel
         @test c_wmles_visc.wall_bc isa AlgebraicWMLESWallBC
         @test c_wmles_visc.active_set.config.eps_grow == 1.0e-3
-        @test c_wmles_visc.active_set.config.growth_rate == 0.20
+        @test c_wmles_visc.active_set.config.growth_rate == 0.12
 
         c_wmles_inviscid = parse_case_toml("""
         [fluid]

@@ -473,29 +473,44 @@ end
         dz_lo = periodic_z ? max(-rz, -gnz) : max(-rz, -bz)
         dz_hi = periodic_z ? min(rz, gnz) : min(rz, gnz - Int32(1) - bz)
 
-        for dz in dz_lo:dz_hi
-            vz = bz + dz
-            wz = periodic_z ? mod(vz, gnz) : vz
-            for dy in dy_lo:dy_hi
-                vy = by + dy
-                wy = periodic_y ? mod(vy, gny) : vy
-                for dx in dx_lo:dx_hi
-                    vx = bx + dx
-                    wx = periodic_x ? mod(vx, gnx) : vx
-                    b = flat_bucket_index(wx, wy, wz, gnx, gny)
-                    bs = bucket_start[b]
-                    be = bucket_end[b]
-                    if bs <= Int32(0)
-                        continue
-                    end
-                    for s in bs:be
-                        k = sorted_indices[s]
-                        ddx = minimum_image_delta(px[k] - qx, lx, periodic_x)
-                        ddy = minimum_image_delta(py[k] - qy, ly, periodic_y)
-                        ddz = minimum_image_delta(pz[k] - qz, lz, periodic_z)
-                        r_lim = clear_factor * 0.5 * (hq + ph[k])
-                        if ddx * ddx + ddy * ddy + ddz * ddz < r_lim * r_lim
-                            return true
+        max_shell = max(max(abs(dx_lo), abs(dx_hi)), max(max(abs(dy_lo), abs(dy_hi)), max(abs(dz_lo), abs(dz_hi))))
+        for shell in Int32(0):max_shell
+            zlo = max(dz_lo, -shell)
+            zhi = min(dz_hi, shell)
+            ylo = max(dy_lo, -shell)
+            yhi = min(dy_hi, shell)
+            xlo = max(dx_lo, -shell)
+            xhi = min(dx_hi, shell)
+            for dz in zlo:zhi
+                az = abs(dz)
+                vz = bz + dz
+                wz = periodic_z ? mod(vz, gnz) : vz
+                for dy in ylo:yhi
+                    ay = abs(dy)
+                    vy = by + dy
+                    wy = periodic_y ? mod(vy, gny) : vy
+                    on_zy_shell = (az == shell) || (ay == shell)
+                    for dx in xlo:xhi
+                        if !on_zy_shell && abs(dx) != shell
+                            continue
+                        end
+                        vx = bx + dx
+                        wx = periodic_x ? mod(vx, gnx) : vx
+                        b = flat_bucket_index(wx, wy, wz, gnx, gny)
+                        bs = bucket_start[b]
+                        be = bucket_end[b]
+                        if bs <= Int32(0)
+                            continue
+                        end
+                        for s in bs:be
+                            k = sorted_indices[s]
+                            ddx = minimum_image_delta(px[k] - qx, lx, periodic_x)
+                            ddy = minimum_image_delta(py[k] - qy, ly, periodic_y)
+                            ddz = minimum_image_delta(pz[k] - qz, lz, periodic_z)
+                            r_lim = clear_factor * 0.5 * (hq + ph[k])
+                            if ddx * ddx + ddy * ddy + ddz * ddz < r_lim * r_lim
+                                return true
+                            end
                         end
                     end
                 end
@@ -757,6 +772,18 @@ end
     end
 end
 
+@inline function _splitmix64_u64(x::UInt64)
+    z = x + UInt64(0x9e3779b97f4a7c15)
+    z = (z ⊻ (z >> 30)) * UInt64(0xbf58476d1ce4e5b9)
+    z = (z ⊻ (z >> 27)) * UInt64(0x94d049bb133111eb)
+    return z ⊻ (z >> 31)
+end
+
+@kernel function hash_morton_keys_kernel!(keys)
+    i = Int32(@index(Global))
+    @inbounds keys[i] = _splitmix64_u64(keys[i])
+end
+
 @kernel function status_to_accept_mask_kernel!(mask, @Const(status))
     i = Int32(@index(Global))
     @inbounds mask[i] = status[i] == Int32(1) ? Int32(1) : Int32(0)
@@ -804,6 +831,9 @@ function morton_poisson_disk_filter(
         compute_morton_keys_fixed!(keys, cand_x, cand_y, cand_z, q_auto)
     else
         compute_morton_keys!(keys, cand_x, cand_y, cand_z, domain)
+    end
+    if n > 2048
+        hash_morton_keys_kernel!(backend)(keys; ndrange = n)
     end
     perm = sortperm(keys)
 
@@ -930,37 +960,63 @@ end
         dz_lo = periodic_z ? max(-rz, -gnz) : max(-rz, -bz)
         dz_hi = periodic_z ? min(rz, gnz) : min(rz, gnz - Int32(1) - bz)
 
+        cell_dx = 1.0 / ginv_dx
+        cell_dy = 1.0 / ginv_dy
+        cell_dz = 1.0 / ginv_dz
+        half_pad = cell_dx * abs(dx_dir) + cell_dy * abs(dy_dir) + cell_dz * abs(dz_dir)
         r2_max = cone_radius * cone_radius
-        for dz in dz_lo:dz_hi
-            vz = bz + dz
-            wz = periodic_z ? mod(vz, gnz) : vz
-            for dy in dy_lo:dy_hi
-                vy = by + dy
-                wy = periodic_y ? mod(vy, gny) : vy
-                for dx in dx_lo:dx_hi
-                    vx = bx + dx
-                    wx = periodic_x ? mod(vx, gnx) : vx
-                    b = flat_bucket_index(wx, wy, wz, gnx, gny)
-                    bs = bucket_start[b]
-                    be = bucket_end[b]
-                    if bs <= Int32(0)
-                        continue
-                    end
-                    for s in bs:be
-                        k = sorted_indices[s]
-                        if k == self_idx
+        cos2 = cos_cone * cos_cone
+        max_shell = max(max(abs(dx_lo), abs(dx_hi)), max(max(abs(dy_lo), abs(dy_hi)), max(abs(dz_lo), abs(dz_hi))))
+
+        for shell in Int32(0):max_shell
+            zlo = max(dz_lo, -shell)
+            zhi = min(dz_hi, shell)
+            ylo = max(dy_lo, -shell)
+            yhi = min(dy_hi, shell)
+            xlo = max(dx_lo, -shell)
+            xhi = min(dx_hi, shell)
+            for dz in zlo:zhi
+                az = abs(dz)
+                vz = bz + dz
+                wz = periodic_z ? mod(vz, gnz) : vz
+                pz_b = Float64(dz) * cell_dz * dz_dir
+                for dy in ylo:yhi
+                    ay = abs(dy)
+                    vy = by + dy
+                    wy = periodic_y ? mod(vy, gny) : vy
+                    on_zy_shell = (az == shell) || (ay == shell)
+                    pyz_b = pz_b + Float64(dy) * cell_dy * dy_dir
+                    for dx in xlo:xhi
+                        if !on_zy_shell && abs(dx) != shell
                             continue
                         end
-                        ddx = minimum_image_delta(px[k] - xi, lx, periodic_x)
-                        ddy = minimum_image_delta(py[k] - yi, ly, periodic_y)
-                        ddz = minimum_image_delta(pz[k] - zi, lz, periodic_z)
-                        d2 = ddx * ddx + ddy * ddy + ddz * ddz
-                        if d2 <= 1.0e-24 || d2 > r2_max
+                        if pyz_b + Float64(dx) * cell_dx * dx_dir + half_pad <= 0.0
                             continue
                         end
-                        proj = ddx * dx_dir + ddy * dy_dir + ddz * dz_dir
-                        if proj > 0.0 && (proj * proj > cos_cone * cos_cone * d2)
-                            return true
+                        vx = bx + dx
+                        wx = periodic_x ? mod(vx, gnx) : vx
+                        b = flat_bucket_index(wx, wy, wz, gnx, gny)
+                        bs = bucket_start[b]
+                        be = bucket_end[b]
+                        if bs <= Int32(0)
+                            continue
+                        end
+                        for s in bs:be
+                            k = sorted_indices[s]
+                            if k == self_idx
+                                continue
+                            end
+                            ddx = minimum_image_delta(px[k] - xi, lx, periodic_x)
+                            ddy = minimum_image_delta(py[k] - yi, ly, periodic_y)
+                            ddz = minimum_image_delta(pz[k] - zi, lz, periodic_z)
+                            d2 = ddx * ddx + ddy * ddy + ddz * ddz
+                            if d2 <= 1.0e-24 || d2 > r2_max
+                                continue
+                            end
+                            proj = ddx * dx_dir + ddy * dy_dir + ddz * dz_dir
+                            if proj > 0.0 && (proj * proj > cos2 * d2)
+                                return true
+                            end
                         end
                     end
                 end
@@ -970,12 +1026,23 @@ end
     end
 end
 
+@kernel function compact_active_indices_kernel!(out_idx, @Const(mask), @Const(prefix_end))
+    i = Int32(@index(Global))
+    @inbounds begin
+        if mask[i] == Int32(1)
+            out_idx[prefix_end[i]] = i
+        end
+    end
+end
+
 @kernel function propose_virtual_ambient_kernel!(
     cand_x,
     cand_y,
     cand_z,
     cand_h,
     valid_mask,
+    @Const(cand_cells),
+    use_subset::Bool,
     @Const(gen_x),
     @Const(gen_y),
     @Const(gen_z),
@@ -1009,7 +1076,8 @@ end
     tid = Int32(@index(Global))
     @inbounds begin
         zero_based = tid - Int32(1)
-        c = div(zero_based, n_dirs) + Int32(1)
+        slot = div(zero_based, n_dirs) + Int32(1)
+        c = use_subset ? cand_cells[slot] : slot
         d = rem(zero_based, n_dirs) + Int32(1)
 
         hi = cell_h[c]
@@ -1047,6 +1115,22 @@ end
             end
         end
 
+        too_close = has_nearby_point_in_grid(
+            qx, qy, qz, hq,
+            clear_factor, max_search_r,
+            gen_x, gen_y, gen_z, cell_h,
+            sorted_indices, bucket_start, bucket_end,
+            gxmin, gymin, gzmin,
+            ginv_dx, ginv_dy, ginv_dz,
+            gnx, gny, gnz,
+            lx, ly, lz,
+            domain.periodic_x, domain.periodic_y, domain.periodic_z,
+        )
+        if too_close
+            valid_mask[tid] = Int32(0)
+            return
+        end
+
         cos_cone = mode == Int32(3) ? 0.72 : 0.76
         cone_r = max(3.2 * max(hi, hq), 2.5 * h_max_active)
         occluded = has_forward_cone_occluder_in_grid(
@@ -1062,22 +1146,6 @@ end
             domain.periodic_x, domain.periodic_y, domain.periodic_z,
         )
         if occluded
-            valid_mask[tid] = Int32(0)
-            return
-        end
-
-        too_close = has_nearby_point_in_grid(
-            qx, qy, qz, hq,
-            clear_factor, max_search_r,
-            gen_x, gen_y, gen_z, cell_h,
-            sorted_indices, bucket_start, bucket_end,
-            gxmin, gymin, gzmin,
-            ginv_dx, ginv_dy, ginv_dz,
-            gnx, gny, gnz,
-            lx, ly, lz,
-            domain.periodic_x, domain.periodic_y, domain.periodic_z,
-        )
-        if too_close
             valid_mask[tid] = Int32(0)
             return
         end
@@ -1103,7 +1171,8 @@ function update_virtual_ambient_sites!(
     active::ActiveSetState,
     domain::AbstractDomain,
     sdf::AbstractFluidSDF,
-    config::ActiveSetConfig,
+    config::ActiveSetConfig;
+    graph::Union{Nothing, FaceGraph} = nothing,
 )
     backend = KernelAbstractions.get_backend(active.gen_x)
     n_cells = length(active.gen_x)
@@ -1115,6 +1184,47 @@ function update_virtual_ambient_sites!(
         return 0
     end
 
+    use_subset = false
+    cand_cells = zeros_device(backend, Int32, 1)
+    n_src = n_cells
+    if graph !== nothing && Int(graph.n_cells) > 0 && Int(graph.n_cells) <= n_cells && n_cells >= 256
+        n_g = Int(graph.n_cells)
+        f_a = zeros_device(backend, Int32, n_g)
+        f_b = zeros_device(backend, Int32, n_g)
+        mark_frontier_cells_kernel!(backend)(
+            f_a,
+            graph.cell_face_offsets,
+            graph.cell_face_ids,
+            graph.face_tag;
+            ndrange = n_g,
+        )
+        for _ in 1:2
+            dilate_cell_flag_kernel!(backend)(
+                f_b, f_a,
+                graph.cell_face_offsets, graph.cell_face_ids, graph.cell_face_sign,
+                graph.face_owner, graph.face_neighbor, graph.face_tag;
+                ndrange = n_g,
+            )
+            f_a, f_b = f_b, f_a
+        end
+        cand_mask = if n_g == n_cells
+            f_a
+        else
+            cm = allocate_device(backend, Int32, n_cells)
+            copyto!(cm, 1, f_a, 1, n_g)
+            fill!(view(cm, (n_g + 1):n_cells), Int32(1))
+            cm
+        end
+        c_pref = cumsum(cand_mask)
+        n_sub = Int(device_last_int(c_pref))
+        if n_sub > 0 && n_sub < n_cells
+            cand_cells = allocate_device(backend, Int32, n_sub)
+            compact_active_indices_kernel!(backend)(cand_cells, cand_mask, c_pref; ndrange = n_cells)
+            use_subset = true
+            n_src = n_sub
+        end
+    end
+
     grid = build_spatial_grid(backend, active.gen_x, active.gen_y, active.gen_z, domain; target_per_cell = 4.0)
     h_max_active = min(Float64(maximum(active.cell_h)) * (1.0 + config.growth_rate), config.h_max)
     max_search_r = config.ambient_clear_factor * h_max_active * (1.0 + 1.0e-9)
@@ -1123,7 +1233,7 @@ function update_virtual_ambient_sites!(
     ly = domain.periodic_y ? (domain.ymax - domain.ymin) : 1.0
     lz = domain.periodic_z ? (domain.zmax - domain.zmin) : 1.0
 
-    n_cand = n_cells * Int(n_dirs)
+    n_cand = n_src * Int(n_dirs)
     cand_x = allocate_device(backend, Float64, n_cand)
     cand_y = allocate_device(backend, Float64, n_cand)
     cand_z = allocate_device(backend, Float64, n_cand)
@@ -1132,6 +1242,7 @@ function update_virtual_ambient_sites!(
 
     propose_virtual_ambient_kernel!(backend)(
         cand_x, cand_y, cand_z, cand_h, valid_mask,
+        cand_cells, use_subset,
         active.gen_x, active.gen_y, active.gen_z, active.cell_h,
         grid.sorted_indices, grid.bucket_start, grid.bucket_end,
         grid.xmin, grid.ymin, grid.zmin,
@@ -1828,10 +1939,12 @@ function build_active_static_step(
 end
 
 """
-    build_active_moving_step(active, vel_x, vel_y, vel_z, dt, domain; sdf_start=EmptySDF(), sdf_end=sdf_start, sdf_mid=interpolate_sdf(sdf_start, sdf_end, 0.5), wall_margin=0.0, mirror_band=0.0, target_per_cell=4.0, ambient_velocity=(0.0, 0.0, 0.0), pcg_rtol=1.0e-15, pcg_max_iters=0, max_planes=DEFAULT_MAX_PLANES, max_vertices=DEFAULT_MAX_VERTICES) -> MovingVoronoiStep
+    build_active_moving_step(active, vel_x, vel_y, vel_z, dt, domain; sdf_start=EmptySDF(), sdf_end=sdf_start, sdf_mid=interpolate_sdf(sdf_start, sdf_end, 0.5), wall_margin=0.0, mirror_band=0.0, target_per_cell=4.0, ambient_velocity=(0.0, 0.0, 0.0), pcg_rtol=1.0e-15, pcg_max_iters=0, max_planes=DEFAULT_MAX_PLANES, max_vertices=DEFAULT_MAX_VERTICES, vol_start_cached=nothing, graph_start_cached=nothing, compute_topology_stats=true) -> MovingVoronoiStep
 
 Construct a moving 3D Voronoi step with exact discrete GCL reconciliation for
-the active-set cloud `active` and its virtual ambient frontier sites.
+the active-set cloud `active` and its virtual ambient frontier sites. Pass
+`vol_start_cached` (for example `prev_step.vol_end` or `adapt_step.vol_end`) and
+`compute_topology_stats = false` to skip rebuilding the start tessellation.
 """
 function build_active_moving_step(
     active::ActiveSetState,
@@ -1851,6 +1964,9 @@ function build_active_moving_step(
     pcg_max_iters::Integer = 0,
     max_planes::Integer = DEFAULT_MAX_PLANES,
     max_vertices::Integer = DEFAULT_MAX_VERTICES,
+    vol_start_cached::Union{Nothing, AbstractVector{Float64}} = nothing,
+    graph_start_cached::Union{Nothing, FaceGraph} = nothing,
+    compute_topology_stats::Bool = true,
     spatial_index::Symbol = :auto,
     clipper_backend::Symbol = :auto,
     preconditioner::Symbol = :auto,
@@ -1880,6 +1996,9 @@ function build_active_moving_step(
         pcg_max_iters = pcg_max_iters,
         max_planes = max_planes,
         max_vertices = max_vertices,
+        vol_start_cached = vol_start_cached,
+        graph_start_cached = graph_start_cached,
+        compute_topology_stats = compute_topology_stats,
         spatial_index = spatial_index,
         clipper_backend = clipper_backend,
         preconditioner = preconditioner,
@@ -2518,12 +2637,15 @@ function cull_sliver_cells!(
     max_passes::Integer = 4,
     min_cells::Integer = 4,
     return_h_target::Bool = false,
+    step::Union{Nothing, MovingVoronoiStep} = nothing,
+    return_step::Bool = false,
     max_planes::Integer = DEFAULT_MAX_PLANES,
     max_vertices::Integer = DEFAULT_MAX_VERTICES,
 )
     backend = KernelAbstractions.get_backend(active.gen_x)
     cur_state = state
     cur_h_target = h_target
+    cur_step = step
     total_merged = 0
     collar_r = active_collar_radius(config)
     use_metric = h_target !== nothing
@@ -2533,12 +2655,17 @@ function cull_sliver_cells!(
         n_cells <= Int(min_cells) && break
         ensure_active_cooldown!(active)
 
-        step_pre = build_active_static_step(
-            active, 1.0, domain;
-            sdf = sdf,
-            max_planes = max_planes,
-            max_vertices = max_vertices,
-        )
+        step_pre = if cur_step !== nothing && length(cur_step.vol_mid) == n_cells
+            cur_step
+        else
+            build_active_static_step(
+                active, 1.0, domain;
+                sdf = sdf,
+                max_planes = max_planes,
+                max_vertices = max_vertices,
+            )
+        end
+        cur_step = step_pre
         graph_pre = step_pre.graph_mid
         vol_pre = step_pre.vol_mid
 
@@ -2553,9 +2680,6 @@ function cull_sliver_cells!(
                 mark_wall_collar_cells!(is_collar, active, graph_pre, domain, sdf; collar_radius = collar_r)
             end
             is_bridge = zeros_device(backend, Int32, n_cells)
-            if protect_bridges
-                mark_bridge_cells!(is_bridge, graph_pre)
-            end
             rank_key = allocate_device(backend, Float64, n_cells)
             detect_coarsen_and_sliver_candidates_kernel!(backend)(
                 sliver_cand,
@@ -2578,10 +2702,15 @@ function cull_sliver_cells!(
                 config.sliver_min_factor,
                 coarsen_ratio,
                 protect_collar,
-                protect_bridges;
+                false;
                 ndrange = n_cells,
             )
             Int(sum(sliver_cand)) == 0 && break
+            if protect_bridges
+                mark_bridge_cells!(is_bridge, graph_pre; cand_mask = sliver_cand)
+                filter_non_bridge_candidates_kernel!(backend)(sliver_cand, is_bridge; ndrange = n_cells)
+                Int(sum(sliver_cand)) == 0 && break
+            end
 
             select_1hop_priority_winners_kernel!(backend)(
                 win1,
@@ -2766,9 +2895,13 @@ function cull_sliver_cells!(
 
         active.adapt_cooldown = next_cd
         cur_state = next_state
+        cur_step = step_post
         total_merged += n_del
     end
 
+    if return_step
+        return return_h_target ? (cur_state, total_merged, cur_h_target, cur_step) : (cur_state, total_merged, cur_step)
+    end
     if return_h_target
         return (cur_state, total_merged, cur_h_target)
     end
@@ -3311,6 +3444,9 @@ function _insert_candidates_conservatively!(
     eos::IdealGasEOS,
     ref::ActiveSetReference;
     cooldown_steps::Integer = DEFAULT_ADAPT_COOLDOWN_STEPS,
+    graph_pre::Union{Nothing, FaceGraph} = nothing,
+    mirror_band::Float64 = 0.0,
+    return_step::Bool = false,
     max_planes::Integer = DEFAULT_MAX_PLANES,
     max_vertices::Integer = DEFAULT_MAX_VERTICES,
 )
@@ -3318,7 +3454,9 @@ function _insert_candidates_conservatively!(
     ensure_active_cooldown!(active)
     n_old = length(active.gen_x)
     n_ins = length(ins_x)
-    n_ins == 0 && return state
+    if n_ins == 0
+        return return_step ? (state, nothing) : state
+    end
     n_new = n_old + n_ins
 
     new_gx = allocate_device(backend, Float64, n_new)
@@ -3346,11 +3484,12 @@ function _insert_candidates_conservatively!(
     active.adapt_cooldown = new_cd
     active.next_gen_id += UInt64(n_ins)
 
-    update_virtual_ambient_sites!(active, domain, sdf, config)
+    update_virtual_ambient_sites!(active, domain, sdf, config; graph = graph_pre)
 
     step_post = build_active_static_step(
         active, 1.0, domain;
         sdf = sdf,
+        mirror_band = mirror_band,
         max_planes = max_planes,
         max_vertices = max_vertices,
     )
@@ -3396,7 +3535,7 @@ function _insert_candidates_conservatively!(
         eos.gamma, ref.p_base;
         ndrange = n_new,
     )
-    return next_state
+    return return_step ? (next_state, step_post) : next_state
 end
 
 @kernel function ambient_volume_exchange_exact_kernel!(
@@ -3536,6 +3675,9 @@ function _morton_poisson_disk_filter_with_score(
         compute_morton_keys_fixed!(keys, cand_x, cand_y, cand_z, q_auto)
     else
         compute_morton_keys!(keys, cand_x, cand_y, cand_z, domain)
+    end
+    if n > 2048
+        hash_morton_keys_kernel!(backend)(keys; ndrange = n)
     end
     perm = sortperm(keys)
 
@@ -3949,6 +4091,8 @@ function close_internal_pinholes!(
     close_radius_factor::Float64 = 2.2,
     cos_cone::Float64 = 0.80,
     cooldown_steps::Integer = DEFAULT_ADAPT_COOLDOWN_STEPS,
+    graph_pre::Union{Nothing, FaceGraph} = nothing,
+    return_step::Bool = false,
     max_planes::Integer = DEFAULT_MAX_PLANES,
     max_vertices::Integer = DEFAULT_MAX_VERTICES,
 )
@@ -3957,7 +4101,7 @@ function close_internal_pinholes!(
     n_amb = length(active.amb_x)
     headroom = max(0, Int(max_cells) - n_cur)
     if n_cur == 0 || n_amb == 0 || headroom == 0
-        return (state, 0)
+        return return_step ? (state, 0, nothing) : (state, 0)
     end
 
     _, _, slab_axis = detect_mesh_dimension(active.gen_x, active.gen_y, active.gen_z, domain)
@@ -3991,7 +4135,9 @@ function close_internal_pinholes!(
 
     pref = cumsum(valid_mask)
     n_valid = Int(sum(valid_mask))
-    n_valid == 0 && return (state, 0)
+    if n_valid == 0
+        return return_step ? (state, 0, nothing) : (state, 0)
+    end
 
     vx = allocate_device(backend, Float64, n_valid)
     vy = allocate_device(backend, Float64, n_valid)
@@ -4002,7 +4148,9 @@ function close_internal_pinholes!(
     wq = max(0.05 * config.h0, 1.0e-6)
     px, py, pz, ph = morton_poisson_disk_filter(vx, vy, vz, vh, domain; min_spacing_factor = config.dedup_factor, world_quantum = wq)
     n_ins = min(length(px), headroom)
-    n_ins == 0 && return (state, 0)
+    if n_ins == 0
+        return return_step ? (state, 0, nothing) : (state, 0)
+    end
 
     if n_ins < length(px)
         px = copy(view(px, 1:n_ins))
@@ -4017,14 +4165,16 @@ function close_internal_pinholes!(
         build_active_static_step(active, 1.0, domain; sdf = sdf, max_planes = max_planes, max_vertices = max_vertices).vol_mid
     end
 
-    new_state = _insert_candidates_conservatively!(
+    new_state, step_post = _insert_candidates_conservatively!(
         active, state, v_pre, px, py, pz, ph,
         domain, sdf, config, eos, ref;
         cooldown_steps = cooldown_steps,
+        graph_pre = (graph_pre !== nothing && Int(graph_pre.n_cells) == n_cur) ? graph_pre : nothing,
+        return_step = true,
         max_planes = max_planes,
         max_vertices = max_vertices,
     )
-    return (new_state, n_ins)
+    return return_step ? (new_state, n_ins, step_post) : (new_state, n_ins)
 end
 
 @kernel function init_component_ids_kernel!(comp_id)
@@ -4248,6 +4398,15 @@ end
     end
 end
 
+@kernel function filter_non_bridge_candidates_kernel!(cand_mask, @Const(is_bridge))
+    c = Int32(@index(Global))
+    @inbounds begin
+        if is_bridge[c] != Int32(0)
+            cand_mask[c] = Int32(0)
+        end
+    end
+end
+
 @kernel function mark_bridge_cells_kernel!(
     is_bridge,
     @Const(deg_int),
@@ -4257,9 +4416,15 @@ end
     @Const(face_owner),
     @Const(face_neighbor),
     @Const(face_tag),
+    @Const(cand_mask),
+    use_cand_mask::Bool,
 )
     c = Int32(@index(Global))
     @inbounds begin
+        if use_cand_mask && cand_mask[c] == Int32(0)
+            is_bridge[c] = Int32(0)
+            return
+        end
         deg = deg_int[c]
         if deg == Int32(0)
             is_bridge[c] = Int32(1)
@@ -4396,6 +4561,7 @@ function mark_bridge_cells!(
     is_bridge::AbstractVector{Int32},
     graph::FaceGraph;
     deg_int::Union{Nothing, AbstractVector{Int32}} = nothing,
+    cand_mask::Union{Nothing, AbstractVector{Int32}} = nothing,
 )
     n = length(is_bridge)
     n == 0 && return is_bridge
@@ -4409,10 +4575,13 @@ function mark_bridge_cells!(
             ndrange = n,
         )
     end
+    use_mask = cand_mask !== nothing && length(cand_mask) == n
+    mask_arg = use_mask ? cand_mask : deg
     mark_bridge_cells_kernel!(backend)(
         is_bridge, deg,
         graph.cell_face_offsets, graph.cell_face_ids, graph.cell_face_sign,
-        graph.face_owner, graph.face_neighbor, graph.face_tag;
+        graph.face_owner, graph.face_neighbor, graph.face_tag,
+        mask_arg, use_mask;
         ndrange = n,
     )
     return is_bridge
@@ -5398,12 +5567,14 @@ function recycle_and_insert_tier2!(
     collar_radius::Float64 = active_collar_radius(config),
     cooldown_steps::Integer = DEFAULT_ADAPT_COOLDOWN_STEPS,
     min_cells::Integer = 4,
+    mirror_band::Float64 = 0.0,
+    return_step::Bool = false,
     max_planes::Integer = DEFAULT_MAX_PLANES,
     max_vertices::Integer = DEFAULT_MAX_VERTICES,
 )
     backend = KernelAbstractions.get_backend(active.gen_x)
     n_cand = length(cand_x)
-    n_cand == 0 && return (state, 0, 0)
+    n_cand == 0 && return return_step ? (state, 0, 0, nothing) : (state, 0, 0)
 
     neg_rho = allocate_device(backend, Float64, n_cand)
     negate_f64_kernel!(backend)(neg_rho, cand_rho; ndrange = n_cand)
@@ -5443,7 +5614,7 @@ function recycle_and_insert_tier2!(
     allow_now = max(0, Int(max_cells) - length(active.gen_x))
     n_ins = min(n_free + n_recycled, allow_now)
     if n_ins <= 0
-        return (cur_state, 0, n_recycled)
+        return return_step ? (cur_state, 0, n_recycled, nothing) : (cur_state, 0, n_recycled)
     end
 
     ins_x = n_ins == n_cand ? sx : copy(view(sx, 1:n_ins))
@@ -5454,18 +5625,21 @@ function recycle_and_insert_tier2!(
     if v_cur === nothing || length(v_cur) != length(active.gen_x)
         v_cur = build_active_static_step(
             active, 1.0, domain;
-            sdf = sdf, max_planes = max_planes, max_vertices = max_vertices,
+            sdf = sdf, mirror_band = mirror_band, max_planes = max_planes, max_vertices = max_vertices,
         ).vol_mid
     end
 
-    cur_state = _insert_candidates_conservatively!(
+    cur_state, step_post = _insert_candidates_conservatively!(
         active, cur_state, v_cur, ins_x, ins_y, ins_z, ins_h,
         domain, sdf, config, eos, ref;
         cooldown_steps = cooldown_steps,
+        graph_pre = (step !== nothing && Int(step.graph_mid.n_cells) == length(active.gen_x)) ? step.graph_mid : nothing,
+        mirror_band = mirror_band,
+        return_step = true,
         max_planes = max_planes,
         max_vertices = max_vertices,
     )
-    return (cur_state, n_ins, n_recycled)
+    return return_step ? (cur_state, n_ins, n_recycled, step_post) : (cur_state, n_ins, n_recycled)
 end
 
 @kernel function compute_frontier_spawn_scores_kernel!(
@@ -6586,6 +6760,8 @@ function split_interior_cells!(
     limiter::AbstractSlopeLimiter = BarthJespersenLimiter(),
     collar_radius::Float64 = active_collar_radius(config),
     min_cells::Integer = 4,
+    mirror_band::Float64 = 0.0,
+    return_step::Bool = false,
     max_planes::Integer = DEFAULT_MAX_PLANES,
     max_vertices::Integer = DEFAULT_MAX_VERTICES,
 )
@@ -6615,6 +6791,7 @@ function split_interior_cells!(
             cur_step = build_active_static_step(
                 active, 1.0, domain;
                 sdf = sdf,
+                mirror_band = mirror_band,
                 max_planes = max_planes,
                 max_vertices = max_vertices,
             )
@@ -6913,6 +7090,7 @@ function split_interior_cells!(
         step_post = build_active_static_step(
             active, 1.0, domain;
             sdf = sdf,
+            mirror_band = mirror_band,
             max_planes = max_planes,
             max_vertices = max_vertices,
         )
@@ -6980,11 +7158,11 @@ function split_interior_cells!(
         total_split += n_split
     end
 
-    return (cur_state, total_split, total_recycled)
+    return return_step ? (cur_state, total_split, total_recycled, cur_step) : (cur_state, total_split, total_recycled)
 end
 
 """
-    adapt_active_set!(active, state, eos, ref, domain, sdf, config; step=nothing, res_config=nothing, res_field=nothing, max_cells=..., enable_spawn=true, enable_prune=true, enable_sliver_cull=true, enable_body_refine=(res_field===nothing), enable_interior_split=(res_field!==nothing), enable_far_coarsen=true, enable_topology_cleanup=true, enable_pinhole_closing=true, refresh_ambient=true, min_cells=16, cooldown_steps=DEFAULT_ADAPT_COOLDOWN_STEPS, split_max_passes=2, tier2_x=nothing, tier2_y=nothing, tier2_z=nothing, tier2_h=nothing, tier2_rho=nothing, max_planes=DEFAULT_MAX_PLANES, max_vertices=DEFAULT_MAX_VERTICES) -> (EulerState, ActiveSetAdaptStats)
+    adapt_active_set!(active, state, eos, ref, domain, sdf, config; step=nothing, res_config=nothing, res_field=nothing, max_cells=..., enable_spawn=true, enable_prune=true, enable_sliver_cull=true, enable_body_refine=(res_field===nothing), enable_interior_split=(res_field!==nothing), enable_far_coarsen=true, enable_topology_cleanup=true, enable_pinhole_closing=true, refresh_ambient=true, min_cells=16, cooldown_steps=DEFAULT_ADAPT_COOLDOWN_STEPS, split_max_passes=2, tier2_x=nothing, tier2_y=nothing, tier2_z=nothing, tier2_h=nothing, tier2_rho=nothing, mirror_band=0.0, return_step=false, max_planes=DEFAULT_MAX_PLANES, max_vertices=DEFAULT_MAX_VERTICES) -> (EulerState, ActiveSetAdaptStats) or (EulerState, ActiveSetAdaptStats, Union{Nothing, MovingVoronoiStep})
 
 Execute one full on-device self-growing active-set lifecycle pass at the end of
 a time step:
@@ -7036,6 +7214,8 @@ function adapt_active_set!(
     tier2_z::Union{Nothing, AbstractVector{Float64}} = nothing,
     tier2_h::Union{Nothing, AbstractVector{Float64}} = nothing,
     tier2_rho::Union{Nothing, AbstractVector{Float64}} = nothing,
+    mirror_band::Float64 = 0.0,
+    return_step::Bool = false,
     max_planes::Integer = DEFAULT_MAX_PLANES,
     max_vertices::Integer = DEFAULT_MAX_VERTICES,
 )
@@ -7070,9 +7250,10 @@ function adapt_active_set!(
     h_target_cur = has_res_ht ? copy(res_field.h_target) : copy(active.cell_h)
     psi_shock_cur = (res_field !== nothing && length(res_field.psi_shock) == n_before) ? copy(res_field.psi_shock) : nothing
 
+    sliver_step = step
     if enable_sliver_cull && n_before > 4
         if has_res_ht
-            cur_state, n_slivers, h_target_cur = cull_sliver_cells!(
+            cur_state, n_slivers, h_target_cur, sliver_step = cull_sliver_cells!(
                 active, cur_state, domain, sdf, config;
                 h_target = h_target_cur,
                 coarsen_ratio = coarsen_ratio,
@@ -7082,6 +7263,8 @@ function adapt_active_set!(
                 enable_far_coarsen = enable_far_coarsen,
                 min_cells = min(Int(min_cells), max(4, Int(min_cells))),
                 return_h_target = true,
+                step = step,
+                return_step = true,
                 max_planes = max_planes,
                 max_vertices = max_vertices,
             )
@@ -7089,9 +7272,11 @@ function adapt_active_set!(
                 psi_shock_cur = nothing
             end
         else
-            cur_state, n_slivers = cull_sliver_cells!(
+            cur_state, n_slivers, sliver_step = cull_sliver_cells!(
                 active, cur_state, domain, sdf, config;
                 enable_far_coarsen = enable_far_coarsen,
+                step = step,
+                return_step = true,
                 max_planes = max_planes,
                 max_vertices = max_vertices,
             )
@@ -7101,8 +7286,8 @@ function adapt_active_set!(
         end
     end
 
-    cur_step = if step !== nothing && n_slivers == 0 && length(step.vol_end) == length(active.gen_x)
-        step
+    cur_step = if sliver_step !== nothing && length(sliver_step.vol_end) == length(active.gen_x)
+        sliver_step
     else
         build_active_static_step(
             active, 1.0, domain;
@@ -7173,11 +7358,13 @@ function adapt_active_set!(
 
     if enable_topology_cleanup && enable_pinhole_closing && n_cur > 0 && Int64(n_cur) < cap_cells
         n_before_pin = n_cur
-        cur_state, n_pinholes_closed = close_internal_pinholes!(
+        cur_state, n_pinholes_closed, pin_step = close_internal_pinholes!(
             active, cur_state, eos, ref, domain, sdf, config;
             vol_pre = cur_step.vol_end,
             max_cells = cap_cells,
             cooldown_steps = cooldown_steps,
+            graph_pre = cur_step.graph_mid,
+            return_step = true,
             max_planes = max_planes,
             max_vertices = max_vertices,
         )
@@ -7185,10 +7372,14 @@ function adapt_active_set!(
             did_refresh_amb = true
             psi_shock_cur = nothing
             n_cur = length(active.gen_x)
-            cur_step = build_active_static_step(
-                active, 1.0, domain;
-                sdf = sdf, max_planes = max_planes, max_vertices = max_vertices,
-            )
+            cur_step = if pin_step !== nothing && length(pin_step.vol_mid) == n_cur
+                pin_step
+            else
+                build_active_static_step(
+                    active, 1.0, domain;
+                    sdf = sdf, max_planes = max_planes, max_vertices = max_vertices,
+                )
+            end
             if length(h_target_cur) == n_before_pin
                 ext_ht = allocate_device(backend, Float64, n_cur)
                 pin_ch = copy(view(active.cell_h, (n_before_pin + 1):n_cur))
@@ -7502,10 +7693,13 @@ function adapt_active_set!(
                         sx, sy, sz, sh = tx, ty, tz, th
                     end
                     n_pre_sp = length(active.gen_x)
-                    cur_state = _insert_candidates_conservatively!(
+                    cur_state, step_after_sp = _insert_candidates_conservatively!(
                         active, cur_state, vol_cur, sx, sy, sz, sh,
                         domain, sdf, config, eos, ref;
                         cooldown_steps = cooldown_steps,
+                        graph_pre = (cur_step !== nothing && Int(cur_step.graph_mid.n_cells) == n_pre_sp) ? cur_step.graph_mid : nothing,
+                        mirror_band = mirror_band,
+                        return_step = true,
                         max_planes = max_planes,
                         max_vertices = max_vertices,
                     )
@@ -7521,18 +7715,24 @@ function adapt_active_set!(
                         append_vec_f64_kernel!(backend)(ext_psi, psi_shock_cur, zeros_device(backend, Float64, n_spawned), Int32(n_pre_sp); ndrange = n_post_sp)
                         psi_shock_cur = ext_psi
                     end
-                    if n_valid_r > 0 || enable_interior_split
-                        step_after_sp = build_active_static_step(
-                            active, 1.0, domain;
-                            sdf = sdf,
-                            max_planes = max_planes,
-                            max_vertices = max_vertices,
-                        )
+                    if step_after_sp !== nothing
+                        cur_step = step_after_sp
                         vol_cur = step_after_sp.vol_mid
+                    end
+                    if n_valid_r > 0 || enable_interior_split
+                        if step_after_sp === nothing || length(step_after_sp.vol_mid) != n_post_sp
+                            step_after_sp = build_active_static_step(
+                                active, 1.0, domain;
+                                sdf = sdf,
+                                max_planes = max_planes,
+                                max_vertices = max_vertices,
+                            )
+                            vol_cur = step_after_sp.vol_mid
+                            cur_step = step_after_sp
+                        end
                         sensor = zeros_device(backend, Float64, n_post_sp)
                         compute_perturbation_sensor!(sensor, cur_state, step_after_sp, eos, ref)
                         grow_flag = zeros_device(backend, Int32, n_post_sp)
-                        cur_step = step_after_sp
                     end
                 end
             end
@@ -7571,7 +7771,7 @@ function adapt_active_set!(
                     min_spacing_factor = config.dedup_factor, world_quantum = wq,
                 )
                 if length(ax_r) > 0
-                    cur_state, n_ref_t2, n_rec_t2 = recycle_and_insert_tier2!(
+                    cur_state, n_ref_t2, n_rec_t2, step_t2 = recycle_and_insert_tier2!(
                         active, cur_state,
                         ax_r, ay_r, az_r, ah_r, ar_r,
                         h_target_cur, sensor, grow_flag,
@@ -7583,6 +7783,8 @@ function adapt_active_set!(
                         collar_radius = collar_r,
                         cooldown_steps = cooldown_steps,
                         min_cells = min(Int(min_cells), Int(cap_cells)),
+                        mirror_band = mirror_band,
+                        return_step = true,
                         max_planes = max_planes,
                         max_vertices = max_vertices,
                     )
@@ -7590,6 +7792,10 @@ function adapt_active_set!(
                     n_recycled += n_rec_t2
                     if n_ref_t2 > 0 || n_rec_t2 > 0
                         did_refresh_amb = true
+                        if step_t2 !== nothing && length(step_t2.vol_mid) == length(active.gen_x)
+                            cur_step = step_t2
+                            vol_cur = step_t2.vol_mid
+                        end
                         if n_rec_t2 > 0
                             n_cur = length(active.gen_x)
                             prune_mask = zeros_device(backend, Int32, n_cur)
@@ -7601,7 +7807,7 @@ function adapt_active_set!(
     end
 
     if enable_interior_split && length(active.gen_x) > 0 && length(h_target_cur) == length(active.gen_x)
-        cur_state, n_split_int, n_rec_int = split_interior_cells!(
+        cur_state, n_split_int, n_rec_int, step_after_split = split_interior_cells!(
             active, cur_state, h_target_cur, eos, domain, sdf, config;
             step = cur_step,
             split_ratio = split_ratio,
@@ -7615,16 +7821,22 @@ function adapt_active_set!(
             psi_shock = psi_shock_cur,
             collar_radius = collar_r,
             min_cells = min(Int(min_cells), Int(cap_cells)),
+            mirror_band = mirror_band,
+            return_step = true,
             max_planes = max_planes,
             max_vertices = max_vertices,
         )
         n_refined += n_split_int
         n_recycled += n_rec_int
         if n_split_int > 0 || n_rec_int > 0
-            cur_step = build_active_static_step(
-                active, 1.0, domain;
-                sdf = sdf, max_planes = max_planes, max_vertices = max_vertices,
-            )
+            cur_step = if step_after_split !== nothing && length(step_after_split.vol_mid) == length(active.gen_x)
+                step_after_split
+            else
+                build_active_static_step(
+                    active, 1.0, domain;
+                    sdf = sdf, mirror_band = mirror_band, max_planes = max_planes, max_vertices = max_vertices,
+                )
+            end
             vol_cur = cur_step.vol_mid
             if n_rec_int > 0
                 prune_mask = zeros_device(backend, Int32, length(active.gen_x))
@@ -7650,12 +7862,16 @@ function adapt_active_set!(
                 invert_mask_kernel!(backend)(full_keep, prune_mask; ndrange = n_pm)
             end
 
-            step_pre_p = build_active_static_step(
-                active, 1.0, domain;
-                sdf = sdf,
-                max_planes = max_planes,
-                max_vertices = max_vertices,
-            )
+            step_pre_p = if cur_step !== nothing && length(cur_step.vol_mid) == n_total_now
+                cur_step
+            else
+                build_active_static_step(
+                    active, 1.0, domain;
+                    sdf = sdf,
+                    max_planes = max_planes,
+                    max_vertices = max_vertices,
+                )
+            end
             vol_pre_all = step_pre_p.vol_mid
             pruned_state, keep_end, n_keep = _compact_active_and_state!(active, cur_state, full_keep)
 
@@ -7671,9 +7887,11 @@ function adapt_active_set!(
                 step_post_p = build_active_static_step(
                     active, 1.0, domain;
                     sdf = sdf,
+                    mirror_band = mirror_band,
                     max_planes = max_planes,
                     max_vertices = max_vertices,
                 )
+                cur_step = step_post_p
                 rho_b = ref.rho_base
                 rhou_b = rho_b * ref.u_base
                 rhov_b = rho_b * ref.v_base
@@ -7685,6 +7903,8 @@ function adapt_active_set!(
                     rho_b, rhou_b, rhov_b, rhow_b, rhoE_b;
                     ndrange = n_keep,
                 )
+            else
+                cur_step = nothing
             end
             cur_state = pruned_state
             n_pruned = n_prune_raw
@@ -7702,13 +7922,18 @@ function adapt_active_set!(
                 max_vertices = max_vertices,
             ).vol_mid
         end
-        update_virtual_ambient_sites!(active, domain, sdf, config)
+        update_virtual_ambient_sites!(
+            active, domain, sdf, config;
+            graph = (cur_step !== nothing && Int(cur_step.graph_mid.n_cells) == n_now) ? cur_step.graph_mid : nothing,
+        )
         step_post_amb = build_active_static_step(
             active, 1.0, domain;
             sdf = sdf,
+            mirror_band = mirror_band,
             max_planes = max_planes,
             max_vertices = max_vertices,
         )
+        cur_step = step_post_amb
         rho_b = ref.rho_base
         rhou_b = rho_b * ref.u_base
         rhov_b = rho_b * ref.v_base
@@ -7724,14 +7949,18 @@ function adapt_active_set!(
 
     n_after = length(active.gen_x)
     n_front_final = length(is_frontier) == n_after ? Int(sum(is_frontier)) : 0
+    final_step = (cur_step !== nothing && length(cur_step.vol_end) == n_after) ? cur_step : nothing
     if n_after > 0 && (n_spawned > 0 || n_pruned > 0 || n_refined > 0 || n_slivers > 0 ||
                        n_recycled > 0 || n_debris_culled > 0 || n_dangling_culled > 0 || n_pinholes_closed > 0)
-        final_step = build_active_static_step(
-            active, 1.0, domain;
-            sdf = sdf,
-            max_planes = max_planes,
-            max_vertices = max_vertices,
-        )
+        if final_step === nothing
+            final_step = build_active_static_step(
+                active, 1.0, domain;
+                sdf = sdf,
+                mirror_band = mirror_band,
+                max_planes = max_planes,
+                max_vertices = max_vertices,
+            )
+        end
         front_final = zeros_device(backend, Int32, n_after)
         mark_frontier_cells_kernel!(backend)(
             front_final,
@@ -7741,6 +7970,14 @@ function adapt_active_set!(
             ndrange = n_after,
         )
         n_front_final = Int(sum(front_final))
+    elseif return_step && n_after > 0 && final_step === nothing
+        final_step = build_active_static_step(
+            active, 1.0, domain;
+            sdf = sdf,
+            mirror_band = mirror_band,
+            max_planes = max_planes,
+            max_vertices = max_vertices,
+        )
     end
 
     stats = ActiveSetAdaptStats(
@@ -7758,7 +7995,7 @@ function adapt_active_set!(
         Int32(n_pinholes_closed),
         budget_scale,
     )
-    return (cur_state, stats)
+    return return_step ? (cur_state, stats, final_step) : (cur_state, stats)
 end
 
 @kernel function filter_against_existing_kernel!(

@@ -1162,6 +1162,7 @@ function build_distributed_voronoi(
     max_vertices::Integer = DEFAULT_MAX_VERTICES,
     chunk_size::Integer = DEFAULT_VORONOI_CHUNK_SIZE,
     keep_polyhedra::Union{Nothing, Bool} = nothing,
+    extract_graph::Bool = true,
     spatial_index::Symbol = :auto,
     clipper_backend::Symbol = :auto,
 )
@@ -1193,9 +1194,15 @@ function build_distributed_voronoi(
     end
 
     eff_band = count_curved_components(sdf) > Int32(0) ? (mirror_band > 0.0 ? mirror_band : 3.0 * h_est) : 0.0
-    halo_width = initial_halo_width > 0.0 ? initial_halo_width : max(4.0 * h_est, 2.5 * eff_band)
+    halo_width = initial_halo_width > 0.0 ? initial_halo_width : max(2.75 * h_est, 2.5 * eff_band)
 
-    eff_keep = keep_polyhedra === nothing ? (n_owned <= 16384 && (chunk_size <= 0 || n_owned <= Int(chunk_size))) : keep_polyhedra
+    eff_keep = if !extract_graph
+        false
+    elseif keep_polyhedra === nothing
+        n_owned <= 16384 && (chunk_size <= 0 || n_owned <= Int(chunk_size))
+    else
+        keep_polyhedra
+    end
 
     ws = eff_keep ? PolyhedronWorkspace(backend, n_owned; max_planes = max_planes, max_vertices = max_vertices) : nothing
     metrics = eff_keep ? PolyhedronMetrics(backend, n_owned; max_planes = max_planes) : nothing
@@ -1254,7 +1261,7 @@ function build_distributed_voronoi(
                 max_planes = max_planes,
                 max_vertices = max_vertices,
                 chunk_size = chunk_size,
-                extract_graph = true,
+                extract_graph = extract_graph,
                 spatial_index = spatial_index,
                 clipper_backend = clipper_backend,
             )
@@ -1346,7 +1353,9 @@ function build_distributed_voronoi(
         copyto!(view(cz, 1:n_owned), owned_cz)
         copyto!(view(vol, 1:n_owned), owned_vol)
     end
-    exchange_packed_halos!((cx, cy, cz, vol), halo)
+    if extract_graph
+        exchange_packed_halos!((cx, cy, cz, vol), halo)
+    end
 
     return DistributedVoronoiMesh(
         ws, metrics, graph,
@@ -1820,12 +1829,19 @@ function advance_distributed_imex_step!(
         copyto!(view(ws.rhs_total, 1:n_owned), view(ws.b_lin, 1:n_owned))
     end
     fill!(ws.delta_p, 0.0)
-    b_lin_norm = sqrt(max(0.0, distributed_dot(ws.b_lin, ws.b_lin, n_owned, comm)))
+    loc_max_theta, loc_max_cfl, loc_sum_theta, loc_sum_active, loc_max_psi = reduce_imex_face_stats(backend, ws, n_faces)
+    loc_rr_b, _ = pcg_local_reduce_rr_sumr(backend, ws.pcg_ws, ws.b_lin, ws.helmholtz_diag, n_owned, false)
+    sum_buf = Float64[loc_rr_b, loc_sum_theta, loc_sum_active]
+    MPI.Allreduce!(sum_buf, MPI.SUM, comm)
+    b_lin_norm = sqrt(max(0.0, sum_buf[1]))
+    sum_theta = sum_buf[2]
+    sum_active = sum_buf[3]
 
-    loc_max_theta = n_faces > 0 ? Float64(maximum(view(ws.theta, 1:n_faces))) : 0.0
-    loc_max_cfl = n_faces > 0 ? Float64(maximum(view(ws.face_cfl_a, 1:n_faces))) : 0.0
-    max_theta = Float64(MPI.Allreduce(loc_max_theta, MPI.MAX, comm))
-    max_cfl = Float64(MPI.Allreduce(loc_max_cfl, MPI.MAX, comm))
+    max_buf = Float64[loc_max_theta, loc_max_cfl, loc_max_psi]
+    MPI.Allreduce!(max_buf, MPI.MAX, comm)
+    max_theta = max_buf[1]
+    max_cfl = max_buf[2]
+    max_psi = max_buf[3]
 
     prec_choice = resolve_preconditioner_choice(
         config.preconditioner,
@@ -1835,7 +1851,7 @@ function advance_distributed_imex_step!(
         max_cfl_a = max_cfl,
     )
     amg_prec = if prec_choice == :amg && b_lin_norm > config.pcg_atol
-        build_amg_hierarchy(
+        cand = build_amg_hierarchy(
             graph,
             ws.face_weight,
             ws.helmholtz_diag;
@@ -1846,6 +1862,12 @@ function advance_distributed_imex_step!(
             halo = halo,
             comm = comm,
         )
+        if amg_is_degenerate_single_level(cand)
+            free_amg_hierarchy!(cand)
+            nothing
+        else
+            cand
+        end
     else
         nothing
     end
@@ -1900,14 +1922,7 @@ function advance_distributed_imex_step!(
     end
     exchange_state_halo!(state_next, halo)
 
-    loc_sum_theta = n_faces > 0 ? Float64(sum(view(ws.theta, 1:n_faces))) : 0.0
-    loc_sum_active = n_faces > 0 ? Float64(sum(view(ws.face_active_mask, 1:n_faces))) : 0.0
-    loc_max_psi = n_faces > 0 ? Float64(maximum(view(ws.psi_shock, 1:n_faces))) : 0.0
-    loc_dp_max = n_owned > 0 ? Float64(maximum(abs.(view(ws.delta_p, 1:n_owned)))) : 0.0
-
-    sum_theta = Float64(MPI.Allreduce(loc_sum_theta, MPI.SUM, comm))
-    sum_active = Float64(MPI.Allreduce(loc_sum_active, MPI.SUM, comm))
-    max_psi = Float64(MPI.Allreduce(loc_max_psi, MPI.MAX, comm))
+    loc_dp_max = n_owned > 0 ? Float64(maximum(abs, view(ws.delta_p, 1:n_owned))) : 0.0
     dp_max = Float64(MPI.Allreduce(loc_dp_max, MPI.MAX, comm))
 
     return IMEXStepResult(
@@ -2000,21 +2015,21 @@ function build_distributed_moving_voronoi_step(
         build_distributed_voronoi(
             backend, ox_start_dev, oy_start_dev, oz_start_dev, owned_gids, domain, comm;
             sdf = sdf_start, mirror_band = mirror_band, max_planes = max_planes, max_vertices = max_vertices,
-            chunk_size = chunk_size, keep_polyhedra = keep_polyhedra, spatial_index = spatial_index,
-            clipper_backend = clipper_backend,
+            chunk_size = chunk_size, keep_polyhedra = keep_polyhedra, extract_graph = false,
+            spatial_index = spatial_index, clipper_backend = clipper_backend,
         )
     end
     mesh_mid = build_distributed_voronoi(
         backend, ox_mid_dev, oy_mid_dev, oz_mid_dev, owned_gids, domain, comm;
         sdf = sdf_mid, mirror_band = mirror_band, max_planes = max_planes, max_vertices = max_vertices,
-        chunk_size = chunk_size, keep_polyhedra = keep_polyhedra, spatial_index = spatial_index,
-        clipper_backend = clipper_backend,
+        chunk_size = chunk_size, keep_polyhedra = keep_polyhedra, extract_graph = true,
+        spatial_index = spatial_index, clipper_backend = clipper_backend,
     )
     mesh_end = build_distributed_voronoi(
         backend, ox_end_dev, oy_end_dev, oz_end_dev, owned_gids, domain, comm;
         sdf = sdf_end, mirror_band = mirror_band, max_planes = max_planes, max_vertices = max_vertices,
-        chunk_size = chunk_size, keep_polyhedra = keep_polyhedra, spatial_index = spatial_index,
-        clipper_backend = clipper_backend,
+        chunk_size = chunk_size, keep_polyhedra = keep_polyhedra, extract_graph = false,
+        spatial_index = spatial_index, clipper_backend = clipper_backend,
     )
 
     halo = mesh_mid.halo

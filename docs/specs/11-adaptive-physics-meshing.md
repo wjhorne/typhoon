@@ -13,7 +13,7 @@ Replace geometry-only wall-distance spacing (`target_spacing_for_phi`) in `typho
 
 ## 2. User Parameter Surface (`ResolutionConfig`)
 
-Internal numerical invariants stay out of the primary user API (`gradation_rate = 0.20`, `guard_hops = 2`, split/coarsen deadband `[0.6, 1.5]`, `recycle_gain_margin = 2.2`, `N_min = 8` in 3D / `4` in 2D slab, `AR_max = 16`).
+Internal numerical invariants stay out of the primary user API (`gradation_rate = 0.12`, `guard_hops = 2`, split/coarsen deadband `[0.6, 1.35]`, `recycle_gain_margin = 2.2`, `N_min = 8` in 3D / `4` in 2D slab, `AR_max = 16`).
 
 | Field | Role | `ResolutionConfig(:dns)` | `ResolutionConfig()` (WMLES Default) |
 |---|---|---|---|
@@ -21,8 +21,8 @@ Internal numerical invariants stay out of the primary user API (`gradation_rate 
 | `wall_model` | `false`: resolve $\ell_\nu$ ($y_1^+ \le 1$, no-slip). `true`: `AlgebraicWMLESWallBC`, lift $\ell_\nu$ | `false` | `true` |
 | `bl_cells` | Minimum cells across local BL thickness $\delta$ (and wall curvature floor $R_w$) | `32` | `12` |
 | `shock_capturing` | `false`: resolve viscous shock thickness $\delta_{\text{shock}}$. `true`: lift $\delta_{\text{shock}}$, rely on HLLC-LM | `false` | `true` |
-| `feature_cells` | Cells across vortex cores ($r_c$), shear layers, curved shocks ($R_{\text{shock}}$), and entropy layers ($\ell_s$) | `16` | `6` |
-| `wake_decay` | Dimensionless $\phi / r_c$ downstream wake relaxation (`0.0` = untruncated) | `0.0` | `0.03` |
+| `feature_cells` | Cells across vortex cores ($r_c$), shear layers, curved shocks ($R_{\text{shock}}$), and entropy layers ($\ell_s$) | `16` | `8` |
+| `wake_decay` | Dimensionless $\phi / r_c$ downstream wake relaxation (`0.0` = untruncated) | `0.0` | `0.015` |
 | `sgs_model` | `false`: `NoTurbulenceModel`, enforce $h \le 2\eta$. `true`: `WALESGSModel`, lift $\eta$ | `false` | `true` |
 | `max_cells` | Per-rank cell cap enforced via metric scaling + conservative generator recycling | `3_000_000` | `3_000_000` |
 
